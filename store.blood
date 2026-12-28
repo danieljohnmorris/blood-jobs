@@ -5,8 +5,35 @@ priv struct IdRow {
     pub id: i64,
 }
 
-/// Atomically claim up to `limit` due jobs from `queue` for `worker_id`, setting a lease until `now_ns + lease_ns`.
-/// Uses `FOR UPDATE SKIP LOCKED` on PostgreSQL and an atomic transaction on SQLite.
+@derive(Copy, sql.Row)
+priv struct RescueCandidateRow {
+    pub id: i64,
+    pub claim_generation: i64,
+    pub attempt: i64,
+    pub max_attempts: i64,
+}
+
+@derive(Copy, sql.Row)
+priv struct AttemptBudgetRow {
+    pub attempt: i64,
+    pub max_attempts: i64,
+}
+
+priv fn compare_job_order(a: Job, b: Job) -> Ordering {
+    if a.priority < b.priority { return .Less }
+    if a.priority > b.priority { return .Greater }
+    if a.scheduled_at_ns < b.scheduled_at_ns { return .Less }
+    if a.scheduled_at_ns > b.scheduled_at_ns { return .Greater }
+    if a.id < b.id { return .Less }
+    if a.id > b.id { return .Greater }
+    .Equal
+}
+
+/// Atomically claim up to `limit` due jobs from `queue` for `worker_id`, incrementing
+/// `claim_generation` and setting a lease until `now_ns + lease_ns`.
+///
+/// - PostgreSQL: uses a `MATERIALIZED` candidate CTE with `FOR UPDATE SKIP LOCKED` and ordered final projection.
+/// - SQLite: uses a single atomic `UPDATE ... WHERE id IN (...) RETURNING ...` statement (avoiding read-to-write upgrade contention).
 pub fn claim_batch(
     queue: str,
     worker_id: str,
@@ -14,16 +41,65 @@ pub fn claim_batch(
     lease_ns: i64,
     now_ns: i64,
 ) -> Vec<Job> needs { sql.Db } fails { Error } {
-    if limit <= 0 {
-        return []
+    validate_text("queue", queue, 128, false)?
+    validate_text("worker_id", worker_id, 128, false)?
+    if limit <= 0 || limit > 10_000 {
+        fail .InvalidConfig("claim_batch limit must be in 1..=10000")
     }
-    let lease_until = now_ns + lease_ns
+    if lease_ns <= 0 {
+        fail .InvalidDuration("lease_ns must be > 0")
+    }
+    let lease_until = checked_add_ns(now_ns, lease_ns)?
+
     match sql.Db.dialect() {
         .Postgres => {
+            let rows = sql"""
+                WITH candidates AS MATERIALIZED (
+                    SELECT id
+                    FROM blood_jobs
+                    WHERE queue = $queue
+                      AND state IN ('available', 'scheduled', 'retryable')
+                      AND scheduled_at_ns <= $now_ns
+                      AND attempt < max_attempts
+                    ORDER BY priority ASC, scheduled_at_ns ASC, id ASC
+                    LIMIT $limit
+                    FOR UPDATE SKIP LOCKED
+                ),
+                claimed AS (
+                    UPDATE blood_jobs AS j
+                    SET state = 'running',
+                        attempt = j.attempt + 1,
+                        claim_generation = j.claim_generation + 1,
+                        attempted_at_ns = $now_ns,
+                        lease_until_ns = $lease_until,
+                        worker_id = $worker_id
+                    FROM candidates AS c
+                    WHERE j.id = c.id
+                    RETURNING j.id, j.kind, j.queue, j.args_json, j.state, j.priority,
+                              j.attempt, j.max_attempts, j.claim_generation, j.snooze_count,
+                              j.scheduled_at_ns, j.created_at_ns, j.attempted_at_ns,
+                              j.completed_at_ns, j.lease_until_ns, j.worker_id,
+                              j.unique_key, j.unique_until_ns, j.last_error, j.tags_json
+                )
+                SELECT id, kind, queue, args_json, state, priority, attempt, max_attempts,
+                       claim_generation, snooze_count, scheduled_at_ns, created_at_ns,
+                       attempted_at_ns, completed_at_ns, lease_until_ns, worker_id,
+                       unique_key, unique_until_ns, last_error, tags_json
+                FROM claimed
+                ORDER BY priority ASC, scheduled_at_ns ASC, id ASC
+            """.query_as<JobRow>() catch { e => fail .Sql(e) }
+            let out: Vec<Job> = []
+            for r in rows {
+                out.push(job_from_row(r)?)
+            }
+            out
+        }
+        .Sqlite => {
             let rows = sql"""
                 UPDATE blood_jobs
                 SET state = 'running',
                     attempt = attempt + 1,
+                    claim_generation = claim_generation + 1,
                     attempted_at_ns = $now_ns,
                     lease_until_ns = $lease_until,
                     worker_id = $worker_id
@@ -33,179 +109,276 @@ pub fn claim_batch(
                     WHERE queue = $queue
                       AND state IN ('available', 'scheduled', 'retryable')
                       AND scheduled_at_ns <= $now_ns
+                      AND attempt < max_attempts
                     ORDER BY priority ASC, scheduled_at_ns ASC, id ASC
                     LIMIT $limit
-                    FOR UPDATE SKIP LOCKED
                 )
                 RETURNING id, kind, queue, args_json, state, priority, attempt, max_attempts,
-                          scheduled_at_ns, created_at_ns, attempted_at_ns, completed_at_ns,
-                          lease_until_ns, worker_id, unique_key, unique_until_ns, last_error, tags_json
+                          claim_generation, snooze_count, scheduled_at_ns, created_at_ns,
+                          attempted_at_ns, completed_at_ns, lease_until_ns, worker_id,
+                          unique_key, unique_until_ns, last_error, tags_json
             """.returning_all<JobRow>() catch { e => fail .Sql(e) }
             let out: Vec<Job> = []
             for r in rows {
                 out.push(job_from_row(r)?)
             }
+            out.sort_by(compare_job_order)
             out
-        }
-        .Sqlite => {
-            try {
-                sql.tx { tx =>
-                    let ids = tx.query_as<IdRow>(sql"""
-                        SELECT id
-                        FROM blood_jobs
-                        WHERE queue = $queue
-                          AND state IN ('available', 'scheduled', 'retryable')
-                          AND scheduled_at_ns <= $now_ns
-                        ORDER BY priority ASC, scheduled_at_ns ASC, id ASC
-                        LIMIT $limit
-                    """) catch { e => fail .Sql(e) }
-                    let out: Vec<Job> = []
-                    for row in ids {
-                        let jid = row.id
-                        let claimed = tx.returning_opt<JobRow>(sql"""
-                            UPDATE blood_jobs
-                            SET state = 'running',
-                                attempt = attempt + 1,
-                                attempted_at_ns = $now_ns,
-                                lease_until_ns = $lease_until,
-                                worker_id = $worker_id
-                            WHERE id = $jid
-                              AND state IN ('available', 'scheduled', 'retryable')
-                            RETURNING id, kind, queue, args_json, state, priority, attempt, max_attempts,
-                                      scheduled_at_ns, created_at_ns, attempted_at_ns, completed_at_ns,
-                                      lease_until_ns, worker_id, unique_key, unique_until_ns, last_error, tags_json
-                        """) catch { e => fail .Sql(e) }
-                        if claimed is .Some(r) {
-                            out.push(job_from_row(r)?)
-                        }
-                    }
-                    out
-                }?
-            } catch {
-                Error.Sql(e) => fail .Sql(e)
-                Error.Json(e) => fail .Json(e)
-                Error.Cron(e) => fail .Cron(e)
-                Error.Schedule(e) => fail .Schedule(e)
-                Error.InvalidConfig(m) => fail .InvalidConfig(m)
-                Error.InvalidState(m) => fail .InvalidState(m)
-                Error.UnsupportedDialect(d) => fail .UnsupportedDialect(d)
-                Error.NotFound => fail .NotFound
-                e => fail .Sql(e)
-            }
         }
         other => fail .UnsupportedDialect(other)
     }
 }
 
-/// Mark a running job as `Completed`.
-pub fn complete(id: i64, now_ns: i64) -> bool needs { sql.Db } fails { Error } {
+/// Fenced completion inside an existing caller `sql.Tx` (lets business writes + job ack commit atomically).
+pub fn complete_in(tx: sql.Tx, lease: Lease, now_ns: i64) -> TransitionResult needs { sql.Db } fails { Error } {
+    let n = tx.exec(sql"""
+        UPDATE blood_jobs
+        SET state = 'completed',
+            completed_at_ns = $now_ns,
+            lease_until_ns = NULL,
+            worker_id = NULL
+        WHERE id = ${lease.job_id}
+          AND state = 'running'
+          AND claim_generation = ${lease.claim_generation}
+          AND worker_id = ${lease.worker_id}
+          AND lease_until_ns IS NOT NULL
+          AND lease_until_ns > $now_ns
+    """) catch { e => fail .Sql(e) }
+    if n > 0 { .Applied(.Completed) } else { .LostLease }
+}
+
+/// Fenced completion of a running job. Returns `.LostLease` if ownership or lease expired.
+pub fn complete(lease: Lease, now_ns: i64) -> TransitionResult needs { sql.Db } fails { Error } {
     let n = sql"""
         UPDATE blood_jobs
         SET state = 'completed',
             completed_at_ns = $now_ns,
-            lease_until_ns = NULL
-        WHERE id = $id AND state = 'running'
+            lease_until_ns = NULL,
+            worker_id = NULL
+        WHERE id = ${lease.job_id}
+          AND state = 'running'
+          AND claim_generation = ${lease.claim_generation}
+          AND worker_id = ${lease.worker_id}
+          AND lease_until_ns IS NOT NULL
+          AND lease_until_ns > $now_ns
     """.exec() catch { e => fail .Sql(e) }
-    n > 0
+    if n > 0 { .Applied(.Completed) } else { .LostLease }
 }
 
-/// Snooze a running job so it runs again at `next_at_ns` without consuming an attempt.
-pub fn snooze(id: i64, next_at_ns: i64) -> bool needs { sql.Db } fails { Error } {
+/// Fenced snooze of a running job: defers by `delay_ns > 0`, refunds the attempt, increments
+/// `snooze_count`, and preserves `claim_generation` as a monotonic fencing token.
+pub fn snooze(lease: Lease, delay_ns: i64, now_ns: i64) -> TransitionResult needs { sql.Db } fails { Error } {
+    if delay_ns <= 0 {
+        fail .InvalidDuration("snooze delay_ns must be > 0 to prevent hot loops")
+    }
+    let next_at = checked_add_ns(now_ns, delay_ns)?
     let n = sql"""
         UPDATE blood_jobs
         SET state = 'scheduled',
             attempt = CASE WHEN attempt > 0 THEN attempt - 1 ELSE 0 END,
-            scheduled_at_ns = $next_at_ns,
+            snooze_count = snooze_count + 1,
+            scheduled_at_ns = $next_at,
             lease_until_ns = NULL,
             worker_id = NULL
-        WHERE id = $id AND state = 'running'
+        WHERE id = ${lease.job_id}
+          AND state = 'running'
+          AND claim_generation = ${lease.claim_generation}
+          AND worker_id = ${lease.worker_id}
+          AND lease_until_ns IS NOT NULL
+          AND lease_until_ns > $now_ns
     """.exec() catch { e => fail .Sql(e) }
-    n > 0
+    if n > 0 { .Applied(.Scheduled) } else { .LostLease }
 }
 
-/// Transition a failed running job to `Retryable` (with backoff) or `Discarded` if `attempt >= max_attempts`.
-/// Returns the resulting `JobState`.
+/// Fenced retry/discard transition derived from the persisted row's live `attempt` and
+/// `max_attempts` (never a stale caller snapshot).
 pub fn fail_or_retry(
-    job: Job,
+    lease: Lease,
     err_msg: str,
     policy: BackoffPolicy,
     now_ns: i64,
-) -> JobState needs { sql.Db } fails { Error } {
-    let jid = job.id
-    if job.attempt < job.max_attempts {
-        let delay = compute_retry_delay_ns(policy, job.attempt, jid)
-        let next_at = now_ns + delay
-        sql"""
+) -> TransitionResult needs { sql.Db } fails { Error } {
+    policy.validate()?
+    let clean_err = sanitize_error_text(err_msg)
+    let row = sql"""
+        SELECT attempt, max_attempts
+        FROM blood_jobs
+        WHERE id = ${lease.job_id}
+          AND state = 'running'
+          AND claim_generation = ${lease.claim_generation}
+          AND worker_id = ${lease.worker_id}
+          AND lease_until_ns IS NOT NULL
+          AND lease_until_ns > $now_ns
+    """.query_opt<AttemptBudgetRow>() catch { e => fail .Sql(e) }
+    let .Some(budget) = row else { return .LostLease }
+
+    if budget.attempt < budget.max_attempts {
+        let delay = compute_retry_delay_ns(policy, budget.attempt, lease.job_id)?
+        let next_at = checked_add_ns(now_ns, delay)?
+        let n = sql"""
             UPDATE blood_jobs
             SET state = 'retryable',
                 scheduled_at_ns = $next_at,
                 lease_until_ns = NULL,
                 worker_id = NULL,
-                last_error = $err_msg
-            WHERE id = $jid AND state = 'running'
+                last_error = $clean_err
+            WHERE id = ${lease.job_id}
+              AND state = 'running'
+              AND claim_generation = ${lease.claim_generation}
+              AND worker_id = ${lease.worker_id}
+              AND lease_until_ns IS NOT NULL
+              AND lease_until_ns > $now_ns
+              AND attempt < max_attempts
         """.exec() catch { e => fail .Sql(e) }
-        .Retryable
+        if n > 0 { .Applied(.Retryable) } else { .LostLease }
     } else {
-        discard(jid, err_msg, now_ns)?
-        .Discarded
+        discard(lease, clean_err, now_ns)?
     }
 }
 
-/// Permanently move a running job to `Discarded` (dead-letter).
-pub fn discard(id: i64, err_msg: str, now_ns: i64) -> bool needs { sql.Db } fails { Error } {
+/// Fenced permanent dead-letter (`Discarded`) transition.
+pub fn discard(lease: Lease, err_msg: str, now_ns: i64) -> TransitionResult needs { sql.Db } fails { Error } {
+    let clean_err = sanitize_error_text(err_msg)
     let n = sql"""
         UPDATE blood_jobs
         SET state = 'discarded',
             completed_at_ns = $now_ns,
             lease_until_ns = NULL,
-            last_error = $err_msg
-        WHERE id = $id AND state = 'running'
+            worker_id = NULL,
+            last_error = $clean_err
+        WHERE id = ${lease.job_id}
+          AND state = 'running'
+          AND claim_generation = ${lease.claim_generation}
+          AND worker_id = ${lease.worker_id}
+          AND lease_until_ns IS NOT NULL
+          AND lease_until_ns > $now_ns
     """.exec() catch { e => fail .Sql(e) }
-    n > 0
+    if n > 0 { .Applied(.Discarded) } else { .LostLease }
 }
 
-/// Cancel a running job with a reason.
-pub fn cancel_running(id: i64, reason: str, now_ns: i64) -> bool needs { sql.Db } fails { Error } {
+/// Fenced cancellation initiated by the active worker handler.
+pub fn cancel_running(lease: Lease, reason: str, now_ns: i64) -> TransitionResult needs { sql.Db } fails { Error } {
+    let clean_reason = sanitize_error_text(reason)
     let n = sql"""
         UPDATE blood_jobs
         SET state = 'cancelled',
             completed_at_ns = $now_ns,
             lease_until_ns = NULL,
-            last_error = $reason
-        WHERE id = $id AND state = 'running'
+            worker_id = NULL,
+            last_error = $clean_reason
+        WHERE id = ${lease.job_id}
+          AND state = 'running'
+          AND claim_generation = ${lease.claim_generation}
+          AND worker_id = ${lease.worker_id}
+          AND lease_until_ns IS NOT NULL
+          AND lease_until_ns > $now_ns
     """.exec() catch { e => fail .Sql(e) }
-    n > 0
+    if n > 0 { .Applied(.Cancelled) } else { .LostLease }
 }
 
-/// Extend the lease on a running job owned by `worker_id`.
-pub fn heartbeat(id: i64, worker_id: str, new_lease_until_ns: i64) -> bool needs { sql.Db } fails { Error } {
+/// Fenced monotonic lease extension: requires active ownership, matching `claim_generation`,
+/// an unexpired lease (`lease_until_ns > now_ns`), and strictly extending deadline (`new_deadline > lease_until_ns`).
+/// Returns `.Some(updated_lease)` on success, `.None` if ownership was lost or deadline did not advance.
+pub fn heartbeat(
+    lease: Lease,
+    extend_ns: i64,
+    now_ns: i64,
+) -> Option<Lease> needs { sql.Db } fails { Error } {
+    if extend_ns <= 0 {
+        fail .InvalidDuration("heartbeat extend_ns must be > 0")
+    }
+    let new_deadline = checked_add_ns(now_ns, extend_ns)?
     let n = sql"""
         UPDATE blood_jobs
-        SET lease_until_ns = $new_lease_until_ns
-        WHERE id = $id AND state = 'running' AND worker_id = $worker_id
+        SET lease_until_ns = $new_deadline
+        WHERE id = ${lease.job_id}
+          AND state = 'running'
+          AND claim_generation = ${lease.claim_generation}
+          AND worker_id = ${lease.worker_id}
+          AND lease_until_ns IS NOT NULL
+          AND lease_until_ns > $now_ns
+          AND $new_deadline > lease_until_ns
     """.exec() catch { e => fail .Sql(e) }
-    n > 0
+    if n > 0 {
+        .Some(Lease {
+            job_id: lease.job_id
+            claim_generation: lease.claim_generation
+            worker_id: lease.worker_id.clone()
+            lease_until_ns: new_deadline
+        })
+    } else {
+        .None
+    }
 }
 
-/// Rescue stuck `Running` jobs whose `lease_until_ns <= now_ns`.
-/// Jobs with remaining attempts transition to `Retryable`; exhausted jobs transition to `Discarded`.
-/// Returns the total number of rescued jobs.
-pub fn rescue_stuck(now_ns: i64, policy: BackoffPolicy) -> u64 needs { sql.Db } fails { Error } {
-    let stuck_rows = sql"""
-        SELECT id, kind, queue, args_json, state, priority, attempt, max_attempts,
-               scheduled_at_ns, created_at_ns, attempted_at_ns, completed_at_ns,
-               lease_until_ns, worker_id, unique_key, unique_until_ns, last_error, tags_json
+/// Bounded, fenced rescue of stuck `.Running` jobs whose `lease_until_ns <= now_ns`.
+/// Re-checks `claim_generation` AND `lease_until_ns <= now_ns` inside every UPDATE so a
+/// concurrent heartbeat renewal or concurrent rescuer can never be clobbered.
+/// Returns the exact count of rows transitioned.
+pub fn rescue_stuck(
+    now_ns: i64,
+    limit: i64,
+    policy: BackoffPolicy,
+) -> u64 needs { sql.Db } fails { Error } {
+    policy.validate()?
+    if limit < 0 || limit > 10_000 {
+        fail .InvalidConfig("rescue_stuck limit must be in 0..=10000")
+    }
+    if limit == 0 {
+        return 0
+    }
+    let candidates = sql"""
+        SELECT id, claim_generation, attempt, max_attempts
         FROM blood_jobs
         WHERE state = 'running'
           AND lease_until_ns IS NOT NULL
           AND lease_until_ns <= $now_ns
-        ORDER BY id ASC
-    """.query_as<JobRow>() catch { e => fail .Sql(e) }
+        ORDER BY lease_until_ns ASC, id ASC
+        LIMIT $limit
+    """.query_as<RescueCandidateRow>() catch { e => fail .Sql(e) }
+
     let rescued: u64 = 0
-    for row in stuck_rows {
-        let job = job_from_row(row)?
-        fail_or_retry(job, "worker lease expired (rescued)", policy, now_ns)?
-        rescued += 1
+    for c in candidates {
+        let jid = c.id
+        let gen = c.claim_generation
+        if c.attempt < c.max_attempts {
+            let delay = compute_retry_delay_ns(policy, c.attempt, jid)?
+            let next_at = checked_add_ns(now_ns, delay)?
+            let n = sql"""
+                UPDATE blood_jobs
+                SET state = 'retryable',
+                    scheduled_at_ns = $next_at,
+                    lease_until_ns = NULL,
+                    worker_id = NULL,
+                    last_error = 'worker lease expired (rescued)'
+                WHERE id = $jid
+                  AND state = 'running'
+                  AND claim_generation = $gen
+                  AND lease_until_ns IS NOT NULL
+                  AND lease_until_ns <= $now_ns
+                  AND attempt < max_attempts
+            """.exec() catch { e => fail .Sql(e) }
+            if n > 0 {
+                rescued += 1
+            }
+        } else {
+            let n = sql"""
+                UPDATE blood_jobs
+                SET state = 'discarded',
+                    completed_at_ns = $now_ns,
+                    lease_until_ns = NULL,
+                    worker_id = NULL,
+                    last_error = 'worker lease expired on final attempt (rescued)'
+                WHERE id = $jid
+                  AND state = 'running'
+                  AND claim_generation = $gen
+                  AND lease_until_ns IS NOT NULL
+                  AND lease_until_ns <= $now_ns
+            """.exec() catch { e => fail .Sql(e) }
+            if n > 0 {
+                rescued += 1
+            }
+        }
     }
     rescued
 }

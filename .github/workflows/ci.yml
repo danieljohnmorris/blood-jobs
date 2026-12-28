@@ -7,6 +7,7 @@ on:
 
 jobs:
   verify:
+    timeout-minutes: 20
     strategy:
       matrix:
         os: [ubuntu-latest, macos-15]
@@ -14,18 +15,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood v0.0.26
+      - name: Install Blood v0.0.26 (pinned + verified)
         run: |
           curl -fsSL https://blood-lang.org/install.sh | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" toolchain install 0.0.26 || true
+          "$HOME/.blood/bin/blood" toolchain default 0.0.26
+          ver=$("$HOME/.blood/bin/blood" --version)
+          echo "$ver"
+          echo "$ver" | grep -q "blood 0.0.26"
 
-      - name: Check, lint, and test (release + memory scrub)
+      - name: Check, lint, debug tests, and scrubbed release tests
         env:
           BLOOD_RT_SCRUB: "1"
           BLOOD_RT_NOCACHE: "1"
         run: |
-          blood --version
           blood pkg fetch
           blood check
           blood lint
+          blood test
           blood test --release

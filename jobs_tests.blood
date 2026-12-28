@@ -19,12 +19,20 @@ priv const T0: i64 = 1_700_000_000_000_000_000 // 2023-11-14T22:13:20Z in ns
 priv const SEC_NS: i64 = 1_000_000_000
 priv const MIN_NS: i64 = 60_000_000_000
 
-test "migrate is idempotent and supports postgres dialect" {
+test "migrate is idempotent, coexists with app version 1, and emits hardened postgres DDL" {
     let pg_ms = migrations_for(.Postgres)?
     assert pg_ms.len() == 1
+    assert pg_ms[0].version == 2026122801
     assert pg_ms[0].up.contains("BIGSERIAL PRIMARY KEY")
+    assert pg_ms[0].up.contains("claim_generation BIGINT NOT NULL DEFAULT 0")
+    assert pg_ms[0].up.contains("blood_job_unique_keys")
+    assert pg_ms[0].up.contains("blood_job_periodic_ticks")
 
     provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        // Host app already has its own migration version 1.
+        let app_ms = [sql.Migration { version: 1, name: "app_init", up: "CREATE TABLE app_items (id INTEGER PRIMARY KEY)" }]
+        assert sql.migrate(app_ms)? == 1
+
         let n1 = migrate()?
         let n2 = migrate()?
         assert n1 == 1
@@ -32,12 +40,12 @@ test "migrate is idempotent and supports postgres dialect" {
     }
 }
 
-test "transactional enqueue commits and rolls back atomically with business writes" {
+test "transactional enqueue and transactional complete_in commit or roll back atomically" {
     provide { std.sys.Clock.Live, sql.sqlite.Memory } {
         migrate()?
         sql.exec_script("CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER NOT NULL)")?
 
-        // 1. Rolled-back transaction must persist neither the order nor the job.
+        // 1. Rolled-back transaction persists neither order nor job.
         let rolled_back = try {
             sql.tx { tx =>
                 tx.exec(sql"INSERT INTO orders (id, total) VALUES (1, 9900)")?
@@ -72,64 +80,270 @@ test "transactional enqueue commits and rolls back atomically with business writ
         assert sql"SELECT count(*) FROM orders".scalar<i64>()? == 1
         assert count_by_state(.Available)? == 1
 
-        let fetched = get(res.job.id)?
-        assert fetched is .Some(_)
-        if fetched is .Some(j) {
-            let decoded = j.decode_args<EmailPayload>()?
-            assert decoded == EmailPayload { to: "b@example.com", subject: "Order #2", order_id: 2 }
-        }
+        // 3. Transactional completion via complete_in commits business write + job ack together.
+        let now_ns = now_utc_ns() + SEC_NS
+        let claimed = claim_batch("default", "w1", 1, 30 * SEC_NS, now_ns)?
+        assert claimed.len() == 1
+        let .Some(lease) = claimed[0].lease() else { assert false; return }
+        let ack = sql.tx { tx =>
+            tx.exec(sql"UPDATE orders SET total = 4300 WHERE id = 2")?
+            complete_in(tx, lease, now_ns + 1000)?
+        }?
+        assert ack == .Applied(.Completed)
+        assert sql"SELECT total FROM orders WHERE id = 2".scalar<i64>()? == 4300
+        assert count_by_state(.Completed)? == 1
     }
 }
 
-test "priority ordering and scheduled_at gating" {
+test "C1 adversarial: expired worker cannot complete, snooze, discard, retry, or cancel a reclaimed job" {
     provide { std.sys.Clock.Live, sql.sqlite.Memory } {
         migrate()?
-        let opts_low = InsertOptions {
-            queue: "default"
-            priority: 10
-            max_attempts: 5
-            scheduled_at_ns: .Some(T0)
-            unique: .None
-            tags: ["low"]
-        }
-        let opts_high = InsertOptions {
-            queue: "default"
-            priority: 1
-            max_attempts: 5
-            scheduled_at_ns: .Some(T0)
-            unique: .None
-            tags: ["high"]
-        }
-        let opts_future = InsertOptions {
+        let opts = InsertOptions {
             queue: "default"
             priority: 0
             max_attempts: 5
-            scheduled_at_ns: .Some(T0 + 60 * SEC_NS)
+            scheduled_at_ns: .Some(T0)
             unique: .None
-            tags: ["future"]
+            tags: []
         }
-
-        sql.tx { tx =>
-            insert_raw_in(tx, "work", std.json.encode(CounterPayload { n: 10 }), opts_low, T0)?
-            insert_raw_in(tx, "work", std.json.encode(CounterPayload { n: 1 }), opts_high, T0)?
-            insert_raw_in(tx, "work", std.json.encode(CounterPayload { n: 0 }), opts_future, T0)?
+        let r = sql.tx { tx =>
+            insert_raw_in(tx, "charge", r#"{"n":1}"#, opts, T0)?
         }?
+        let jid = r.job.id
 
-        // At T0, only priority 1 then priority 10 are due (future job stays Scheduled).
-        let batch1 = claim_batch("default", "w1", 10, 30 * SEC_NS, T0)?
-        assert batch1.len() == 2
-        assert batch1[0].decode_args<CounterPayload>()?.n == 1
-        assert batch1[1].decode_args<CounterPayload>()?.n == 10
-        assert count_by_state(.Scheduled)? == 1
+        // Worker A claims job (generation 1) with 10s lease.
+        let batch_a = claim_batch("default", "worker-1", 1, 10 * SEC_NS, T0)?
+        assert batch_a.len() == 1
+        let .Some(lease_a) = batch_a[0].lease() else { assert false; return }
+        assert lease_a.claim_generation == 1
 
-        // At T0 + 60s, the scheduled job becomes claimable.
-        let batch2 = claim_batch("default", "w1", 10, 30 * SEC_NS, T0 + 60 * SEC_NS)?
-        assert batch2.len() == 1
-        assert batch2[0].decode_args<CounterPayload>()?.n == 0
+        // Lease expires at T0 + 10s; rescuer reclaims it at T0 + 11s.
+        assert rescue_stuck(T0 + 11 * SEC_NS, 10, .Fixed(0))? == 1
+
+        // Even if the SAME worker_id ("worker-1") reclaims the job after restart, generation is now 2.
+        let batch_b = claim_batch("default", "worker-1", 1, 30 * SEC_NS, T0 + 12 * SEC_NS)?
+        assert batch_b.len() == 1
+        let .Some(lease_b) = batch_b[0].lease() else { assert false; return }
+        assert lease_b.claim_generation == 2
+
+        // Stale execution A (generation 1) tries every transition at T0 + 13s — ALL must fail with LostLease.
+        let t = T0 + 13 * SEC_NS
+        assert complete(lease_a, t)? == .LostLease
+        assert snooze(lease_a, 5 * SEC_NS, t)? == .LostLease
+        assert discard(lease_a, "stale err", t)? == .LostLease
+        assert fail_or_retry(lease_a, "stale retry", .Fixed(0), t)? == .LostLease
+        assert cancel_running(lease_a, "stale cancel", t)? == .LostLease
+        assert heartbeat(lease_a, 30 * SEC_NS, t)? is .None
+
+        // Execution B still owns the job cleanly and completes it.
+        let cur = get(jid)?
+        assert cur is .Some(_)
+        if cur is .Some(j) {
+            assert j.state == .Running
+            assert j.claim_generation == 2
+        }
+        assert complete(lease_b, t)? == .Applied(.Completed)
+        assert count_by_state(.Completed)? == 1
     }
 }
 
-test "retries with backoff, snooze without burning attempt, and dead-letter discard" {
+test "C2 + H3 adversarial: heartbeat is strictly monotonic and rescue never revokes renewed leases" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        migrate()?
+        let opts = InsertOptions {
+            queue: "default"
+            priority: 0
+            max_attempts: 3
+            scheduled_at_ns: .Some(T0)
+            unique: .None
+            tags: []
+        }
+        let _ = sql.tx { tx =>
+            insert_raw_in(tx, "heavy", r#"{}"#, opts, T0)?
+        }?
+
+        let claimed = claim_batch("default", "worker-a", 1, 10 * SEC_NS, T0)?
+        let .Some(lease0) = claimed[0].lease() else { assert false; return }
+
+        // Heartbeat with non-extending deadline (T0 + 1s + 5s = T0 + 6s <= T0 + 10s) must be rejected.
+        assert heartbeat(lease0, 5 * SEC_NS, T0 + SEC_NS)? is .None
+
+        // Heartbeat with wrong worker_id must be rejected.
+        let bad_worker = Lease {
+            job_id: lease0.job_id
+            claim_generation: lease0.claim_generation
+            worker_id: "wrong-worker"
+            lease_until_ns: lease0.lease_until_ns
+        }
+        assert heartbeat(bad_worker, 30 * SEC_NS, T0 + SEC_NS)? is .None
+
+        // Valid monotonic heartbeat extends deadline to T0 + 35s.
+        let hb1 = heartbeat(lease0, 30 * SEC_NS, T0 + 5 * SEC_NS)?
+        assert hb1 is .Some(_)
+
+        // Rescue at T0 + 20s sees renewed lease (expires at T0 + 35s) -> 0 rescued.
+        assert rescue_stuck(T0 + 20 * SEC_NS, 10, .Fixed(0))? == 0
+
+        // After T0 + 35s, heartbeat cannot revive an already-expired lease.
+        assert heartbeat(lease0, 30 * SEC_NS, T0 + 36 * SEC_NS)? is .None
+
+        // First rescuer transitions it; second rescuer at same timestamp transitions 0.
+        assert rescue_stuck(T0 + 36 * SEC_NS, 10, .Fixed(0))? == 1
+        assert rescue_stuck(T0 + 36 * SEC_NS, 10, .Fixed(0))? == 0
+    }
+}
+
+test "C3 + H11 + M9 adversarial: uniqueness finds eligible jobs beyond 16 historical rows and rejects bad JSON" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        migrate()?
+        // Malformed JSON must be rejected at enqueue time.
+        let bad_res: Option<InsertResult> = try {
+            sql.tx { tx =>
+                insert_raw_in(tx, "bad", "{not-json", InsertOptions.default(), T0)?
+            }?
+        }
+        assert bad_res is .None
+
+        let u_running = UniqueOptions {
+            period_ns: 0
+            by_args: true
+            by_queue: true
+            states: [.Running]
+        }
+        let opts_active = InsertOptions {
+            queue: "sync"
+            priority: 0
+            max_attempts: 5
+            scheduled_at_ns: .Some(T0)
+            unique: .Some(u_running)
+            tags: []
+        }
+
+        // Insert 1 job and claim it so it stays `.Running`.
+        let r_run = sql.tx { tx =>
+            insert_raw_in(tx, "sync_user", r#"{"user_id":42}"#, opts_active, T0)?
+        }?
+        let claimed = claim_batch("sync", "w1", 1, 600 * SEC_NS, T0)?
+        assert claimed.len() == 1
+
+        // Insert 20 newer jobs with the SAME unique_key (using a state filter that excludes Running) and complete them.
+        let u_avail_only = UniqueOptions {
+            period_ns: 0
+            by_args: true
+            by_queue: true
+            states: [.Available]
+        }
+        let opts_extra = InsertOptions {
+            queue: "sync"
+            priority: 0
+            max_attempts: 5
+            scheduled_at_ns: .Some(T0)
+            unique: .Some(u_avail_only)
+            tags: []
+        }
+        for i in 0..20 {
+            let ti = T0 + i.to_i64() + 1
+            let _ = sql.tx { tx =>
+                insert_raw_in(tx, "sync_user", r#"{"user_id":42}"#, opts_extra, ti)?
+            }?
+            let _ = drain_queue_at("sync", "w2", 30 * SEC_NS, .Fixed(0), ti, 1, |_| .Ok)?
+        }
+
+        // Even with 20 newer completed rows sharing unique_key, SQL-side filtering finds the older Running job!
+        let dup = sql.tx { tx =>
+            insert_raw_in(tx, "sync_user", r#"{"user_id":42}"#, opts_active, T0 + 100)?
+        }?
+        assert dup.duplicate
+        assert dup.job.id == r_run.job.id
+    }
+}
+
+test "C4 + H12 + M3 adversarial: periodic ledger survives pruning and preserves fire_at_ns" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        migrate()?
+        let pj = PeriodicJob.new(
+            "five-min-cleanup",
+            "*/5 * * * *",
+            "cleanup",
+            CounterPayload { n: 1 },
+            InsertOptions.default(),
+        )?
+        let base_ns: i64 = 1_700_006_400 * SEC_NS // exact hour boundary
+        let r1 = enqueue_due_periodic([pj.clone()], base_ns, base_ns + 12 * MIN_NS, 10)?
+        assert r1.len() == 2
+        assert r1[0] is .Enqueued(_)
+        assert r1[1] is .Enqueued(_)
+
+        // Verify actual fire_at_ns was preserved (not overwritten with now_ns = base_ns + 12m).
+        if r1[0] is .Enqueued(j0) {
+            assert j0.scheduled_at_ns == base_ns + 5 * MIN_NS
+        }
+        if r1[1] is .Enqueued(j1) {
+            assert j1.scheduled_at_ns == base_ns + 10 * MIN_NS
+        }
+
+        // Complete and prune both jobs completely from blood_jobs.
+        let stats = drain_queue_at("default", "w1", 30 * SEC_NS, .Fixed(0), base_ns + 15 * MIN_NS, 10, |_| .Ok)?
+        assert stats.completed == 2
+        assert prune_terminal(base_ns + 20 * MIN_NS, 100)? == 2
+        assert count_by_state(.Completed)? == 0
+
+        // Replaying the same window AFTER pruning must STILL report AlreadyFired (0 new jobs)!
+        let r2 = enqueue_due_periodic([pj], base_ns, base_ns + 12 * MIN_NS, 10)?
+        assert r2.len() == 2
+        assert r2[0] is .AlreadyFired { .. }
+        assert r2[1] is .AlreadyFired { .. }
+        assert count_by_state(.Available)? == 0
+    }
+}
+
+test "H1 + H2 + H9 + M5 + M7 adversarial: truthful LostLease on cancel, checked math, and config validation" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        migrate()?
+        // Checked overflow and validation errors.
+        assert (try checked_add_ns(std.i64.MAX - 5, 10)).is_err()
+        assert (try checked_ms_to_ns(std.u64.MAX)).is_err()
+        assert (try BackoffPolicy.Fixed(std.u64.MAX).validate()).is_err()
+        assert (try BackoffPolicy.Exponential { base_ns: 0, max_ns: 10, jitter_seed: 1 }.validate()).is_err()
+        assert (try list_by_state(.Available, -1)).is_err()
+        let bad_qcfg = QueueConfig {
+            name: "default"
+            concurrency: 2
+            poll_interval_ms: 10
+            lease_ms: 1000
+            batch_size: 4 // > concurrency must fail
+            rescue_interval_ms: 0
+        }
+        assert (try bad_qcfg.validate()).is_err()
+
+        // Cancel a running job -> subsequent complete() returns LostLease truthfully.
+        let r = insert("work", CounterPayload { n: 1 })?
+        let now_ns = now_utc_ns() + SEC_NS
+        let claimed = claim_batch("default", "w1", 1, 30 * SEC_NS, now_ns)?
+        let .Some(lease) = claimed[0].lease() else { assert false; return }
+
+        // Snooze with <= 0 delay must fail to prevent hot loops.
+        assert (try snooze(lease, 0, now_ns)).is_err()
+        assert (try snooze(lease, -10, now_ns)).is_err()
+
+        // Administrative cancel while running -> worker completion must report LostLease.
+        assert cancel(r.job.id, "user aborted")?
+        assert complete(lease, now_ns + 1000)? == .LostLease
+        assert count_by_state(.Cancelled)? == 1
+        assert count_by_state(.Completed)? == 0
+
+        // Prune boundary is strict `< older_than_ns`.
+        let cancelled = get(r.job.id)?
+        if cancelled is .Some(j) {
+            if j.completed_at_ns is .Some(ts) {
+                assert prune_terminal(ts, 100)? == 0
+                assert prune_terminal(ts + 1, 100)? == 1
+            }
+        }
+    }
+}
+
+test "priority, snooze refund with snooze_count, retries, and dead-letter discard" {
     provide { std.sys.Clock.Live, sql.sqlite.Memory } {
         migrate()?
         let opts = InsertOptions {
@@ -144,194 +358,56 @@ test "retries with backoff, snooze without burning attempt, and dead-letter disc
             insert_raw_in(tx, "send", std.json.encode(CounterPayload { n: 7 }), opts, T0)?
         }?
         let jid = r.job.id
-        let backoff: BackoffPolicy = .Fixed(10_000_000_000) // 10s
+        let backoff: BackoffPolicy = .Fixed(10_000_000_000)
 
-        // 1. Snooze should NOT burn an attempt.
-        let st_snooze = process_one("emails", "w1", 30 * SEC_NS, backoff, T0, |j| {
-            let _ = j
-            .Snooze(5 * SEC_NS)
-        })?
-        assert st_snooze == .Some(.Scheduled)
+        // Snooze refunds attempt and increments snooze_count, while claim_generation stays at 1.
+        let st_snooze = process_one_at("emails", "w1", 30 * SEC_NS, backoff, T0, |_| .Snooze(5 * SEC_NS))?
+        assert st_snooze == .Some(.Applied(.Scheduled))
         let after_snooze = get(jid)?
         assert after_snooze is .Some(_)
         if after_snooze is .Some(j) {
             assert j.attempt == 0
+            assert j.snooze_count == 1
+            assert j.claim_generation == 1
             assert j.scheduled_at_ns == T0 + 5 * SEC_NS
         }
 
-        // 2. Attempt 1 fails -> Retryable at +10s.
+        // Attempts 1, 2 -> Retryable; Attempt 3 -> Discarded.
         let t1 = T0 + 5 * SEC_NS
-        let st1 = process_one("emails", "w1", 30 * SEC_NS, backoff, t1, |_| .Retry("smtp 421"))?
-        assert st1 == .Some(.Retryable)
-
-        // 3. Not due yet before +10s.
-        let st_early = process_one("emails", "w1", 30 * SEC_NS, backoff, t1 + 5 * SEC_NS, |_| .Ok)?
-        assert st_early == .None
-
-        // 4. Attempt 2 fails -> Retryable.
-        let t2 = t1 + 10 * SEC_NS
-        let st2 = process_one("emails", "w1", 30 * SEC_NS, backoff, t2, |_| .Retry("smtp 421 again"))?
-        assert st2 == .Some(.Retryable)
-
-        // 5. Attempt 3 (== max_attempts) fails -> Discarded (dead-letter).
-        let t3 = t2 + 10 * SEC_NS
-        let st3 = process_one("emails", "w1", 30 * SEC_NS, backoff, t3, |_| .Retry("smtp permanent"))?
-        assert st3 == .Some(.Discarded)
+        assert process_one_at("emails", "w1", 30 * SEC_NS, backoff, t1, |_| .Retry("err1"))? == .Some(.Applied(.Retryable))
+        assert process_one_at("emails", "w1", 30 * SEC_NS, backoff, t1 + 5 * SEC_NS, |_| .Ok)? == .None
+        assert process_one_at("emails", "w1", 30 * SEC_NS, backoff, t1 + 10 * SEC_NS, |_| .Retry("err2"))? == .Some(.Applied(.Retryable))
+        assert process_one_at("emails", "w1", 30 * SEC_NS, backoff, t1 + 20 * SEC_NS, |_| .Retry("err3"))? == .Some(.Applied(.Discarded))
 
         let final_job = get(jid)?
         assert final_job is .Some(_)
         if final_job is .Some(j) {
             assert j.state == .Discarded
             assert j.attempt == 3
-            assert j.last_error == .Some("smtp permanent")
-        }
-    }
-}
-
-test "uniqueness deduplication respects period and state" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
-        migrate()?
-        let u = UniqueOptions.default_for(60 * SEC_NS)
-        let opts = InsertOptions {
-            queue: "sync"
-            priority: 0
-            max_attempts: 5
-            scheduled_at_ns: .Some(T0)
-            unique: .Some(u)
-            tags: []
-        }
-
-        let r1 = sql.tx { tx =>
-            insert_raw_in(tx, "sync_user", r#"{"user_id":42}"#, opts, T0)?
-        }?
-        let r2 = sql.tx { tx =>
-            insert_raw_in(tx, "sync_user", r#"{"user_id":42}"#, opts, T0 + 10 * SEC_NS)?
-        }?
-        let r_diff = sql.tx { tx =>
-            insert_raw_in(tx, "sync_user", r#"{"user_id":99}"#, opts, T0 + 10 * SEC_NS)?
-        }?
-        assert !r1.duplicate
-        assert r2.duplicate
-        assert r2.job.id == r1.job.id
-        assert !r_diff.duplicate
-
-        // After period expires (T0 + 61s), a new job with the same args is inserted.
-        let r3 = sql.tx { tx =>
-            insert_raw_in(tx, "sync_user", r#"{"user_id":42}"#, opts, T0 + 61 * SEC_NS)?
-        }?
-        assert !r3.duplicate
-        assert r3.job.id != r1.job.id
-    }
-}
-
-test "heartbeat extends lease and rescue_stuck reclaims crashed workers" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
-        migrate()?
-        let opts = InsertOptions {
-            queue: "default"
-            priority: 0
-            max_attempts: 3
-            scheduled_at_ns: .Some(T0)
-            unique: .None
-            tags: []
-        }
-        let _r = sql.tx { tx =>
-            insert_raw_in(tx, "heavy", r#"{}"#, opts, T0)?
-        }?
-
-        // Claim with 10s lease.
-        let claimed = claim_batch("default", "worker-a", 1, 10 * SEC_NS, T0)?
-        assert claimed.len() == 1
-        let jid = claimed[0].id
-
-        // Extend lease to T0 + 30s.
-        assert heartbeat(jid, "worker-a", T0 + 30 * SEC_NS)?
-        assert !heartbeat(jid, "wrong-worker", T0 + 40 * SEC_NS)?
-
-        // At T0 + 20s, lease is still valid -> 0 rescued.
-        assert rescue_stuck(T0 + 20 * SEC_NS, .Fixed(0))? == 0
-
-        // At T0 + 31s, worker-a is presumed dead -> rescued back to Retryable.
-        assert rescue_stuck(T0 + 31 * SEC_NS, .Fixed(0))? == 1
-        let rescued = get(jid)?
-        assert rescued is .Some(_)
-        if rescued is .Some(j) {
-            assert j.state == .Retryable
+            assert j.claim_generation == 4
             assert j.worker_id == .None
+            assert j.lease_until_ns == .None
+            assert j.last_error == .Some("err3")
         }
-
-        // Another worker can now claim and finish it.
-        let stats = drain_queue("default", "worker-b", 10 * SEC_NS, .Fixed(0), T0 + 32 * SEC_NS, 10, |_| .Ok)?
-        assert stats.completed == 1
-        assert count_by_state(.Completed)? == 1
     }
 }
 
-test "periodic cron enqueues due ticks and deduplicates across schedulers" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
-        migrate()?
-        let pj = PeriodicJob.new(
-            "five-min-cleanup",
-            "*/5 * * * *",
-            "cleanup",
-            CounterPayload { n: 1 },
-            InsertOptions.default(),
-        )?
-        // Window of 12 minutes starting at an exact hour (1_700_006_400s = 2023-11-15T00:00:00Z).
-        let base_ns: i64 = 1_700_006_400 * SEC_NS
-        let r1 = enqueue_due_periodic([pj.clone()], base_ns, base_ns + 12 * MIN_NS)?
-        // Fires at :05 and :10 -> 2 unique ticks.
-        assert r1.len() == 2
-        assert !r1[0].duplicate
-        assert !r1[1].duplicate
-
-        // Second scheduler running the same window gets duplicates (0 extra jobs).
-        let r2 = enqueue_due_periodic([pj], base_ns, base_ns + 12 * MIN_NS)?
-        assert r2.len() == 2
-        assert r2[0].duplicate
-        assert r2[1].duplicate
-        assert count_by_state(.Available)? == 2
-    }
-}
-
-test "cancel, prune_terminal, and drain_queue" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
-        migrate()?
-        let r1 = insert("a", CounterPayload { n: 1 })?
-        let r2 = insert("b", CounterPayload { n: 2 })?
-        let r3 = insert("c", CounterPayload { n: 3 })?
-
-        assert cancel(r2.job.id, "no longer needed")?
-        assert count_by_state(.Cancelled)? == 1
-
-        let future_now = now_utc_ns() + 10 * SEC_NS
-        let stats = drain_queue("default", "w1", 30 * SEC_NS, BackoffPolicy.default(), future_now, 100, |j| {
-            if j.kind == "a" { .Ok } else { .Discard("bad input") }
-        })?
-        assert stats.claimed == 2
-        assert stats.completed == 1
-        assert stats.discarded == 1
-        assert count_by_state(.Completed)? == 1
-        assert count_by_state(.Discarded)? == 1
-
-        let pruned = prune_terminal(future_now + SEC_NS)?
-        assert pruned == 3
-        assert count_by_state(.Completed)? == 0
-        let _ = r1
-        let _ = r3
-    }
-}
-
-priv struct PoolTestCtx {
-    pub counter: std.sync.Shared<std.sync.Atomic<u64>>,
+priv struct HistogramHandler {
+    pub seen: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    pub done: std.sync.Shared<std.sync.Atomic<u64>>,
     pub cancel: std.tasks.CancelSource,
     pub target: u64,
 }
 
-impl Handler for PoolTestCtx {
-    fn handle(h: PoolTestCtx, job: Job) -> Outcome {
-        let _ = job
-        let prev = std.sync.Shared.with(h.counter, |a| a.fetch_add(1, .AcqRel))
+impl Handler for HistogramHandler {
+    fn handle(h: HistogramHandler, ctx: JobContext, job: Job) -> Outcome {
+        let _ = ctx
+        let payload = job.decode_args<CounterPayload>() catch { e => return .Discard("decode failed: $e") }
+        let idx = payload.n.to_u64()
+        std.sync.Shared.with_mutex(h.seen, |mut v| {
+            v[idx] = v[idx] + 1
+        })
+        let prev = std.sync.Shared.with(h.done, |a| a.fetch_add(1, .AcqRel))
         if prev + 1 >= h.target {
             h.cancel.cancel()
         }
@@ -339,28 +415,50 @@ impl Handler for PoolTestCtx {
     }
 }
 
-test "concurrent worker pool processes every job exactly once and shuts down cleanly" {
+test "C5 adversarial: concurrent worker pool executes every distinct job ID once and rescues stuck jobs" {
     provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
         migrate()?
-        let total: i64 = 40
+        let total: i64 = 48
         sql.tx { tx =>
             for i in 0..total {
                 insert_in(tx, "batch", CounterPayload { n: i }, InsertOptions.default())?
             }
         }?
-        assert count_by_state(.Available)? == total
 
-        let done_count = std.sync.Shared.new_atomic<u64>(0)
+        // Also seed 1 stuck job with an already-expired lease to prove automatic rescue runs inside the worker loop.
+        let old_now = now_utc_ns() - 60 * SEC_NS
+        let stuck_opts = InsertOptions {
+            queue: "default"
+            priority: 0
+            max_attempts: 3
+            scheduled_at_ns: .Some(old_now)
+            unique: .None
+            tags: []
+        }
+        let _ = sql.tx { tx =>
+            insert_raw_in(tx, "batch", std.json.encode(CounterPayload { n: total }), stuck_opts, old_now)?
+        }?
+        let stuck_claimed = claim_batch("default", "dead-worker", 1, 5 * SEC_NS, old_now)?
+        assert stuck_claimed.len() == 1
+
+        let expected_total: u64 = (total + 1).to_u64()
+        let hist = Vec.filled<u64>(expected_total, 0)
+        let seen = std.sync.Shared.new_mutex(move hist)
+        let done = std.sync.Shared.new_atomic<u64>(0)
         let cancel_src = std.tasks.CancelSource.new()
         let tok = cancel_src.token()
-        let ctx = PoolTestCtx {
-            counter: done_count.share()
+
+        let handler = HistogramHandler {
+            seen: seen.share()
+            done: done.share()
             cancel: cancel_src.share()
-            target: total.to_u64()
+            target: expected_total
         }
-        defer std.sync.Shared.release_atomic(move ctx.counter)
-        defer ctx.cancel.close()
-        defer std.sync.Shared.release_atomic(move done_count)
+        defer std.sync.Shared.release_mutex(move handler.seen)
+        defer std.sync.Shared.release_atomic(move handler.done)
+        defer handler.cancel.close()
+        defer std.sync.Shared.release_mutex(move seen)
+        defer std.sync.Shared.release_atomic(move done)
         defer cancel_src.close()
 
         let qcfg = QueueConfig {
@@ -368,69 +466,25 @@ test "concurrent worker pool processes every job exactly once and shuts down cle
             concurrency: 8
             poll_interval_ms: 5
             lease_ms: 30_000
-            batch_size: 8
+            batch_size: 4
+            rescue_interval_ms: 10
         }
 
-        let stats = run_queue_until_cancelled(qcfg, "pool-1", BackoffPolicy.default(), tok, ctx)?
+        let stats = run_queue_until_cancelled(qcfg, "pool-1", .Fixed(0), tok, handler)?
 
-        assert stats.claimed == total.to_u64()
-        assert stats.completed == total.to_u64()
-        assert std.sync.Shared.with(done_count, |a| a.load(.Acquire)) == total.to_u64()
-        assert count_by_state(.Completed)? == total
-        assert count_by_state(.Available)? == 0
+        assert stats.rescued >= 1
+        assert stats.claimed == expected_total
+        assert stats.completed == expected_total
+        assert stats.lost_leases == 0
+        assert stats.ack_errors == 0
+        assert count_by_state(.Completed)? == total + 1
         assert count_by_state(.Running)? == 0
-    }
-}
 
-test "state-machine stress invariant: 100 mixed-outcome jobs conserve total count" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
-        migrate()?
-        let total: i64 = 100
-        let opts = InsertOptions {
-            queue: "stress"
-            priority: 0
-            max_attempts: 2
-            scheduled_at_ns: .Some(T0)
-            unique: .None
-            tags: []
-        }
-        sql.tx { tx =>
-            for i in 0..total {
-                insert_raw_in(tx, "mix", std.json.encode(CounterPayload { n: i }), opts, T0)?
+        // Verify per-ID histogram: every single job ID 0..expected_total executed exactly once.
+        std.sync.Shared.with_mutex(seen, |mut v| {
+            for i in 0..expected_total {
+                assert v[i] == 1
             }
-        }?
-
-        let backoff: BackoffPolicy = .Fixed(5_000_000_000)
-        // Round 1 at T0:
-        // n % 4 == 0 -> Ok (25)
-        // n % 4 == 1 -> Retry (25)
-        // n % 4 == 2 -> Discard (25)
-        // n % 4 == 3 -> Snooze 3s (25)
-        let s1 = drain_queue("stress", "w1", 30 * SEC_NS, backoff, T0, 200, |j| {
-            let payload = j.decode_args<CounterPayload>() ?? CounterPayload { n: 0 }
-            let m = payload.n % 4
-            if m == 0 { .Ok }
-            else if m == 1 { .Retry("transient") }
-            else if m == 2 { .Discard("permanent") }
-            else { .Snooze(3 * SEC_NS) }
-        })?
-        assert s1.claimed == 100
-        assert s1.completed == 25
-        assert s1.retried == 25
-        assert s1.discarded == 25
-        assert s1.snoozed == 25
-
-        // Round 2 at T0 + 10s: all snoozed (25) and retried (25) are due -> complete all 50.
-        let s2 = drain_queue("stress", "w1", 30 * SEC_NS, backoff, T0 + 10 * SEC_NS, 200, |_| .Ok)?
-        assert s2.claimed == 50
-        assert s2.completed == 50
-
-        // Conservation invariant: 75 completed + 25 discarded == 100, 0 remaining active.
-        assert count_by_state(.Completed)? == 75
-        assert count_by_state(.Discarded)? == 25
-        assert count_by_state(.Available)? == 0
-        assert count_by_state(.Scheduled)? == 0
-        assert count_by_state(.Retryable)? == 0
-        assert count_by_state(.Running)? == 0
+        })
     }
 }

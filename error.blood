@@ -9,6 +9,76 @@ pub enum Error {
     Schedule(schedule.Error),
     InvalidConfig(str),
     InvalidState(str),
+    InvalidDuration(str),
+    InvalidJson(str),
     UnsupportedDialect(sql.Dialect),
+    LostLease,
     NotFound,
+}
+
+/// Truthful result of a fenced state transition on a running job.
+@derive(Copy, Eq, Show)
+pub enum TransitionResult {
+    /// The database row matched ownership, generation, and lease guards and transitioned to `JobState`.
+    Applied(JobState),
+    /// The transition matched 0 rows because the lease expired, generation advanced, or the job was cancelled/rescued.
+    LostLease,
+}
+
+/// Checked `i64` addition for nanosecond timestamps; fails with `Error.InvalidDuration` on overflow.
+pub fn checked_add_ns(base_ns: i64, delta_ns: i64) -> i64 fails { Error } {
+    if delta_ns > 0 && base_ns > std.i64.MAX - delta_ns {
+        fail .InvalidDuration("timestamp addition overflow")
+    }
+    if delta_ns < 0 && base_ns < std.i64.MIN - delta_ns {
+        fail .InvalidDuration("timestamp addition underflow")
+    }
+    base_ns + delta_ns
+}
+
+/// Checked conversion of milliseconds (`u64`) to positive nanoseconds (`i64`).
+pub fn checked_ms_to_ns(ms: u64) -> i64 fails { Error } {
+    // std.i64.MAX / 1_000_000 = 9_223_372_036_854
+    if ms > 9_223_372_036_854 {
+        fail .InvalidDuration("millisecond duration overflows i64 nanoseconds")
+    }
+    (ms * 1_000_000).to_i64()
+}
+
+/// Checked conversion of `u64` nanoseconds to `i64`.
+pub fn checked_u64_to_i64_ns(ns: u64) -> i64 fails { Error } {
+    if ns > 9_223_372_036_854_775_807 {
+        fail .InvalidDuration("nanosecond duration overflows i64")
+    }
+    ns.to_i64()
+}
+
+/// Validate portable UTF-8 text (no embedded NUL bytes, bounded byte length).
+priv fn validate_text(field: str, value: str, max_bytes: u64, allow_empty: bool) fails { Error } {
+    if !allow_empty && value.is_empty() {
+        fail .InvalidConfig("$field must not be empty")
+    }
+    if value.len() > max_bytes {
+        fail .InvalidConfig("$field exceeds max length ($max_bytes bytes)")
+    }
+    for i in 0..value.len() {
+        if value.byte(i) == 0 {
+            fail .InvalidConfig("$field must not contain NUL bytes")
+        }
+    }
+}
+
+/// Sanitize diagnostic error messages so PostgreSQL text columns never reject NUL bytes
+/// or oversized strings during acknowledgment.
+priv fn sanitize_error_text(raw: str) -> str {
+    let max_len: u64 = 8192
+    let limit = if raw.len() > max_len { raw.floor_char_boundary(max_len) } else { raw.len() }
+    let b = std.bytes.Bytes.with_capacity(limit)
+    for i in 0..limit {
+        let ch = raw.byte(i)
+        if ch != 0 {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() ?? "error message contained invalid UTF-8"
 }

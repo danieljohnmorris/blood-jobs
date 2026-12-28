@@ -4,11 +4,13 @@ River/Oban-style **transactional background job queue** for [Blood](https://gith
 
 Pure Blood, zero `unsafe`, zero C FFI. Enqueue typed jobs atomically inside your existing `pkg/sql` transaction (**PostgreSQL** or **SQLite**) — no Redis or RabbitMQ required.
 
-## Why transactional jobs?
+## Delivery Semantics
 
-With a separate queue broker (Redis/SQS/RabbitMQ), writing to your SQL database and enqueuing a job is a dual-write: if the SQL transaction rolls back, a ghost job still runs; if the process crashes between commit and enqueue, the job is lost.
+- **Transactional enqueue (`insert_in`, `insert_many_in`):** Job persistence is atomic with the caller's SQL transaction. If the transaction rolls back, the job is never persisted; if it commits, the job is durably stored under the database's durability contract.
+- **At-least-once execution with fenced leases:** Every claim atomically increments a monotonic `claim_generation` fencing token. All worker transitions (`complete`, `complete_in`, `snooze`, `fail_or_retry`, `discard`, `cancel_running`, `heartbeat`) enforce `(id, state = 'running', claim_generation, worker_id, lease_until_ns > now_ns)` and return `TransitionResult.LostLease` if ownership expired. External side effects can still occur more than once after a crash or acknowledgment failure, so **handlers must be idempotent**.
+- **Best-effort priority ordering:** Candidate selection orders by `(priority ASC, scheduled_at_ns ASC, id ASC)`. Under concurrent `FOR UPDATE SKIP LOCKED` workers on PostgreSQL, a locked higher-priority row is skipped rather than blocking other workers.
 
-`blood-jobs` stores the queue in a `blood_jobs` table inside your existing database so business writes and job enqueues commit or roll back atomically:
+## Example
 
 ```blood
 @derive(std.Json)
@@ -30,22 +32,22 @@ sql.tx { tx =>
 
 ## Features
 
-- **Transactional enqueue (`insert_in`, `insert_many_in`):** Runs inside your active `sql.Tx` — rollback cancels the job, commit guarantees delivery.
-- **PostgreSQL + SQLite via `pkg/sql`:** Uses `FOR UPDATE SKIP LOCKED` on PostgreSQL and atomic `UPDATE ... RETURNING` transactions on SQLite. Ships its own `pkg/sql/migrate` schema via `jobs.migrate()`.
-- **Typed JSON payloads:** `@derive(std.Json)` structs with `job.decode_args<T>()`.
-- **Priority & scheduled execution:** Lower `priority` runs first; `scheduled_at_ns` holds future jobs in `.Scheduled` until due.
-- **Retries, exponential backoff & dead-lettering:** Built on `pkg/schedule` (`BackoffPolicy.Fixed` and `BackoffPolicy.Exponential` with capping and deterministic full jitter). Exhausted jobs transition to `.Discarded` with `last_error`.
-- **Snooze without burning attempts:** Return `Outcome.Snooze(delay_ns)` to defer a job without incrementing its attempt count.
-- **Uniqueness / deduplication:** `UniqueOptions` hashes `(kind, queue, args)` with XXH64 and prevents duplicate inserts within `period_ns` across chosen states.
-- **Periodic cron jobs:** `PeriodicJob.new` parses 5-field cron via `pkg/schedule.CronSchedule` and deduplicates every tick `(name, fire_at_ns)` across concurrent schedulers.
-- **Lease heartbeats & crash rescue:** `heartbeat` extends leases; `rescue_stuck` reclaims abandoned `.Running` jobs back to `.Retryable` (or `.Discarded`).
-- **Concurrent worker pool & graceful shutdown:** `run_queue_until_cancelled` claims batches on the coordinator (`sql.Db`), fans out up to `concurrency` `Shareable` `Handler` executions via `std.tasks.for_n_bounded`, and drains cleanly on `CancelToken`.
-- **Zero-infra unit testing:** `process_one` and `drain_queue` run deterministically against `sql.sqlite.Memory` in milliseconds.
+- **Transactional enqueue & transactional completion (`insert_in`, `complete_in`):** Commit business writes alongside job enqueue or job acknowledgment in the same `sql.Tx`.
+- **PostgreSQL + SQLite via `pkg/sql`:**
+  - PostgreSQL: `WITH candidates AS MATERIALIZED (... FOR UPDATE SKIP LOCKED)` + ordered `RETURNING`.
+  - SQLite: single-statement atomic `UPDATE ... WHERE id IN (...) RETURNING ...` (no deferred read-to-write upgrade contention).
+  - Ships forward-only `pkg/sql/migrate` schema (`version: 2026122801`) with `CHECK` constraints, partial indexes, uniqueness serialization table, and periodic tick ledger.
+- **Fenced leases & automatic heartbeats:** `claim_generation` prevents expired workers from completing, discarding, snoozing, or renewing another execution's job. `run_queue_until_cancelled` automatically renews live leases every `lease_ms / 3` and runs bounded `rescue_stuck` passes.
+- **Per-execution acknowledgment (no batch barrier):** Coordinator claims only up to free concurrency slots (`concurrency - in_flight`), dispatches each job in its own `std.tasks` `fork` with `JobContext { lease, cancel }`, and acknowledges each job immediately upon completion.
+- **Serialized uniqueness deduplication:** `blood_job_unique_keys` serializes concurrent unique inserts across transactions with SQL-side state & expiration filtering.
+- **Durable periodic cron ledger:** `blood_job_periodic_ticks (periodic_name, fire_at_ns)` `PRIMARY KEY` with `ON CONFLICT DO NOTHING RETURNING` prevents concurrent scheduler double-enqueue and survives job pruning.
+- **O(1) exponential backoff + full jitter:** Validated `BackoffPolicy` using `pkg/schedule` saturating shifts and deterministic jitter with checked `i64` nanosecond math.
+- **Zero-infra deterministic testing:** `process_one_at` and `drain_queue_at` run against `sql.sqlite.Memory` in milliseconds.
 
 ## Install
 
 ```sh
-blood pkg add github:danieljohnmorris/blood-jobs@v0.1.0 --name jobs --caps Clock
+blood pkg add github:danieljohnmorris/blood-jobs@v0.2.0 --name jobs --caps Clock
 ```
 
 Or in `package.blood`:
@@ -56,7 +58,7 @@ deps: [
         name: "jobs"
         source: .Git {
             url: "https://github.com/danieljohnmorris/blood-jobs.git"
-            tag: "v0.1.0"
+            tag: "v0.2.0"
         }
         caps: [.Clock]
     }
@@ -69,9 +71,9 @@ deps: [
 provide { std.sys.Clock.Live, sql.sqlite.Memory } {
     jobs.migrate()?
 
-    let res = jobs.insert("send_receipt", SendReceipt { order_id: 1, email: "a@b.com" })?
+    let _res = jobs.insert("send_receipt", SendReceipt { order_id: 1, email: "a@b.com" })?
 
-    let stats = jobs.drain_queue(
+    let stats = jobs.drain_queue_at(
         "default",
         "worker-1",
         30_000_000_000, // 30s lease
@@ -80,7 +82,8 @@ provide { std.sys.Clock.Live, sql.sqlite.Memory } {
         100,
         |job| {
             if job.kind == "send_receipt" {
-                let _args = job.decode_args<SendReceipt>() ?? SendReceipt { order_id: 0, email: "" }
+                let args = job.decode_args<SendReceipt>() catch { _ => return .Discard("invalid SendReceipt JSON") }
+                let _ = args
                 .Ok
             } else {
                 .Discard("unknown kind")
@@ -88,6 +91,7 @@ provide { std.sys.Clock.Live, sql.sqlite.Memory } {
         },
     )?
     assert stats.completed == 1
+    assert stats.lost_leases == 0
 }
 ```
 
@@ -96,9 +100,10 @@ provide { std.sys.Clock.Live, sql.sqlite.Memory } {
 ```sh
 blood check
 blood lint
+blood test
 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release
 ```
 
 ## License
 
-MIT
+MIT — Copyright (c) 2026 Daniel John Morris

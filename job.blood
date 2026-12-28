@@ -1,5 +1,8 @@
 namespace jobs
 
+/// Maximum allowed `max_attempts` value to bound retry budgets safely.
+pub const MAX_ATTEMPTS_LIMIT: i64 = 10_000
+
 /// Lifecycle state of a persisted background job.
 @derive(Copy, Eq, Hash, Show)
 pub enum JobState {
@@ -45,7 +48,7 @@ pub fn JobState.is_terminal(s: JobState) -> bool {
 /// Uniqueness / deduplication policy for job insertion.
 @derive(Eq, Show)
 pub struct UniqueOptions {
-    /// Deduplication window in nanoseconds (0 = deduplicate across all time for matching states).
+    /// Deduplication window in nanoseconds (0 = deduplicate across all time while matching row exists).
     pub period_ns: i64,
     /// Include serialized JSON args in the uniqueness key.
     pub by_args: bool,
@@ -68,9 +71,9 @@ pub fn UniqueOptions.default_for(period_ns: i64) -> UniqueOptions {
 @derive(Eq, Show)
 pub struct InsertOptions {
     pub queue: str,
-    /// Lower priority numbers are claimed first (default: 0).
+    /// Lower priority numbers are selected first (best-effort candidate ordering; default: 0).
     pub priority: i64,
-    /// Maximum execution attempts before moving to `Discarded` (default: 25).
+    /// Maximum execution attempts before moving to `Discarded` (1..=MAX_ATTEMPTS_LIMIT, default: 25).
     pub max_attempts: i64,
     /// Optional earliest UTC timestamp (epoch ns) when the job may run.
     pub scheduled_at_ns: Option<i64>,
@@ -102,6 +105,10 @@ pub struct Job {
     pub priority: i64,
     pub attempt: i64,
     pub max_attempts: i64,
+    /// Monotonically increasing fencing token incremented on every claim (never decremented by snooze).
+    pub claim_generation: i64,
+    /// Number of times this job has been snoozed.
+    pub snooze_count: i64,
     pub scheduled_at_ns: i64,
     pub created_at_ns: i64,
     pub attempted_at_ns: Option<i64>,
@@ -118,6 +125,29 @@ pub fn Job.decode_args<T: std.Json>(j: Job) -> T fails { Error } {
     std.json.decode<T>(j.args_json) catch { e => fail .Json(e) }
 }
 
+/// Fencing identity for an active claimed execution.
+@derive(Eq, Show)
+pub struct Lease {
+    pub job_id: i64,
+    pub claim_generation: i64,
+    pub worker_id: str,
+    pub lease_until_ns: i64,
+}
+
+pub fn Job.lease(j: Job) -> Option<Lease> {
+    if j.state != .Running {
+        return .None
+    }
+    let .Some(wid) = j.worker_id else { return .None }
+    let .Some(until) = j.lease_until_ns else { return .None }
+    .Some(Lease {
+        job_id: j.id
+        claim_generation: j.claim_generation
+        worker_id: wid.clone()
+        lease_until_ns: until
+    })
+}
+
 /// Result of inserting a job (indicates whether an existing unique job was returned).
 @derive(Eq, Show)
 pub struct InsertResult {
@@ -130,7 +160,7 @@ pub struct InsertResult {
 pub enum Outcome {
     /// Job succeeded and transitions to `Completed`.
     Ok,
-    /// Re-schedule the job after `delay_ns` nanoseconds without burning an attempt.
+    /// Re-schedule the job after `delay_ns` (> 0) nanoseconds without burning an attempt.
     Snooze(i64),
     /// Job failed transiently; retry with backoff up to `max_attempts`, else `Discarded`.
     Retry(str),
@@ -151,6 +181,8 @@ priv struct JobRow {
     pub priority: i64,
     pub attempt: i64,
     pub max_attempts: i64,
+    pub claim_generation: i64,
+    pub snooze_count: i64,
     pub scheduled_at_ns: i64,
     pub created_at_ns: i64,
     pub attempted_at_ns: Option<i64>,
@@ -174,6 +206,8 @@ priv fn job_from_row(r: JobRow) -> Job fails { Error } {
         priority: r.priority
         attempt: r.attempt
         max_attempts: r.max_attempts
+        claim_generation: r.claim_generation
+        snooze_count: r.snooze_count
         scheduled_at_ns: r.scheduled_at_ns
         created_at_ns: r.created_at_ns
         attempted_at_ns: r.attempted_at_ns

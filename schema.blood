@@ -6,10 +6,15 @@ CREATE TABLE IF NOT EXISTS blood_jobs (
     kind TEXT NOT NULL,
     queue TEXT NOT NULL DEFAULT 'default',
     args_json TEXT NOT NULL,
-    state TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN (
+        'available', 'scheduled', 'running',
+        'completed', 'retryable', 'discarded', 'cancelled'
+    )),
     priority INTEGER NOT NULL DEFAULT 0,
-    attempt INTEGER NOT NULL DEFAULT 0,
-    max_attempts INTEGER NOT NULL DEFAULT 25,
+    attempt INTEGER NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+    max_attempts INTEGER NOT NULL DEFAULT 25 CHECK (max_attempts > 0),
+    claim_generation INTEGER NOT NULL DEFAULT 0 CHECK (claim_generation >= 0),
+    snooze_count INTEGER NOT NULL DEFAULT 0 CHECK (snooze_count >= 0),
     scheduled_at_ns INTEGER NOT NULL,
     created_at_ns INTEGER NOT NULL,
     attempted_at_ns INTEGER,
@@ -19,16 +24,41 @@ CREATE TABLE IF NOT EXISTS blood_jobs (
     unique_key TEXT,
     unique_until_ns INTEGER,
     last_error TEXT,
-    tags_json TEXT NOT NULL DEFAULT '[]'
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    CHECK (attempt <= max_attempts),
+    CHECK (
+        state <> 'running'
+        OR (lease_until_ns IS NOT NULL AND worker_id IS NOT NULL AND attempted_at_ns IS NOT NULL)
+    ),
+    CHECK (state = 'running' OR (lease_until_ns IS NULL AND worker_id IS NULL)),
+    CHECK (
+        state NOT IN ('completed', 'discarded', 'cancelled')
+        OR completed_at_ns IS NOT NULL
+    )
 );
-CREATE INDEX IF NOT EXISTS idx_blood_jobs_claim
-    ON blood_jobs (queue, state, priority, scheduled_at_ns, id);
+CREATE INDEX IF NOT EXISTS idx_blood_jobs_due
+    ON blood_jobs (queue, priority, scheduled_at_ns, id)
+    WHERE state IN ('available', 'scheduled', 'retryable');
 CREATE INDEX IF NOT EXISTS idx_blood_jobs_lease
-    ON blood_jobs (state, lease_until_ns);
+    ON blood_jobs (lease_until_ns, id)
+    WHERE state = 'running';
 CREATE INDEX IF NOT EXISTS idx_blood_jobs_unique
-    ON blood_jobs (unique_key, state, unique_until_ns);
+    ON blood_jobs (unique_key, state, unique_until_ns, id)
+    WHERE unique_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_blood_jobs_completed
-    ON blood_jobs (state, completed_at_ns);
+    ON blood_jobs (completed_at_ns, id)
+    WHERE state IN ('completed', 'discarded', 'cancelled');
+
+CREATE TABLE IF NOT EXISTS blood_job_unique_keys (
+    unique_key TEXT PRIMARY KEY
+);
+
+CREATE TABLE IF NOT EXISTS blood_job_periodic_ticks (
+    periodic_name TEXT NOT NULL,
+    fire_at_ns INTEGER NOT NULL,
+    job_id INTEGER,
+    PRIMARY KEY (periodic_name, fire_at_ns)
+);
 """
 
 priv const POSTGRES_MIGRATION_V1: str = """
@@ -37,10 +67,15 @@ CREATE TABLE IF NOT EXISTS blood_jobs (
     kind TEXT NOT NULL,
     queue TEXT NOT NULL DEFAULT 'default',
     args_json TEXT NOT NULL,
-    state TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN (
+        'available', 'scheduled', 'running',
+        'completed', 'retryable', 'discarded', 'cancelled'
+    )),
     priority BIGINT NOT NULL DEFAULT 0,
-    attempt BIGINT NOT NULL DEFAULT 0,
-    max_attempts BIGINT NOT NULL DEFAULT 25,
+    attempt BIGINT NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+    max_attempts BIGINT NOT NULL DEFAULT 25 CHECK (max_attempts > 0),
+    claim_generation BIGINT NOT NULL DEFAULT 0 CHECK (claim_generation >= 0),
+    snooze_count BIGINT NOT NULL DEFAULT 0 CHECK (snooze_count >= 0),
     scheduled_at_ns BIGINT NOT NULL,
     created_at_ns BIGINT NOT NULL,
     attempted_at_ns BIGINT,
@@ -50,19 +85,46 @@ CREATE TABLE IF NOT EXISTS blood_jobs (
     unique_key TEXT,
     unique_until_ns BIGINT,
     last_error TEXT,
-    tags_json TEXT NOT NULL DEFAULT '[]'
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    CHECK (attempt <= max_attempts),
+    CHECK (
+        state <> 'running'
+        OR (lease_until_ns IS NOT NULL AND worker_id IS NOT NULL AND attempted_at_ns IS NOT NULL)
+    ),
+    CHECK (state = 'running' OR (lease_until_ns IS NULL AND worker_id IS NULL)),
+    CHECK (
+        state NOT IN ('completed', 'discarded', 'cancelled')
+        OR completed_at_ns IS NOT NULL
+    )
 );
-CREATE INDEX IF NOT EXISTS idx_blood_jobs_claim
-    ON blood_jobs (queue, state, priority, scheduled_at_ns, id);
+CREATE INDEX IF NOT EXISTS idx_blood_jobs_due
+    ON blood_jobs (queue, priority, scheduled_at_ns, id)
+    WHERE state IN ('available', 'scheduled', 'retryable');
 CREATE INDEX IF NOT EXISTS idx_blood_jobs_lease
-    ON blood_jobs (state, lease_until_ns);
+    ON blood_jobs (lease_until_ns, id)
+    WHERE state = 'running';
 CREATE INDEX IF NOT EXISTS idx_blood_jobs_unique
-    ON blood_jobs (unique_key, state, unique_until_ns);
+    ON blood_jobs (unique_key, state, unique_until_ns, id)
+    WHERE unique_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_blood_jobs_completed
-    ON blood_jobs (state, completed_at_ns);
+    ON blood_jobs (completed_at_ns, id)
+    WHERE state IN ('completed', 'discarded', 'cancelled');
+
+CREATE TABLE IF NOT EXISTS blood_job_unique_keys (
+    unique_key TEXT PRIMARY KEY
+);
+
+CREATE TABLE IF NOT EXISTS blood_job_periodic_ticks (
+    periodic_name TEXT NOT NULL,
+    fire_at_ns BIGINT NOT NULL,
+    job_id BIGINT,
+    PRIMARY KEY (periodic_name, fire_at_ns)
+);
 """
 
 /// Returns the forward-only `sql.Migration` list for the given SQL dialect.
+/// Uses a high namespace version offset (`2026122801`) to avoid colliding with low
+/// application migration version numbers (1, 2, 3, ...) when sharing `schema_migrations`.
 pub fn migrations_for(dialect: sql.Dialect) -> Vec<sql.Migration> fails { Error } {
     let up = match dialect {
         .Sqlite => SQLITE_MIGRATION_V1
@@ -71,8 +133,8 @@ pub fn migrations_for(dialect: sql.Dialect) -> Vec<sql.Migration> fails { Error 
     }
     [
         sql.Migration {
-            version: 1
-            name: "blood_jobs_init"
+            version: 2026122801
+            name: "blood_jobs_v1"
             up: up
         }
     ]

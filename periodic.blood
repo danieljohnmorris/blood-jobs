@@ -10,6 +10,15 @@ pub struct PeriodicJob {
     pub options: InsertOptions,
 }
 
+/// Outcome of attempting to reserve and enqueue one periodic cron tick.
+@derive(Eq, Show)
+pub enum PeriodicTickResult {
+    /// This scheduler won the atomic `(periodic_name, fire_at_ns)` ledger reservation and inserted `job`.
+    Enqueued(Job),
+    /// Another scheduler already reserved `(periodic_name, fire_at_ns)` (even if the job was later pruned).
+    AlreadyFired { periodic_name: str, fire_at_ns: i64 },
+}
+
 pub fn PeriodicJob.new<T: std.Json>(
     name: str,
     cron_expr: str,
@@ -17,8 +26,10 @@ pub fn PeriodicJob.new<T: std.Json>(
     args: T,
     options: InsertOptions,
 ) -> PeriodicJob fails { Error } {
-    if name.is_empty() {
-        fail .InvalidConfig("periodic job name must not be empty")
+    validate_text("periodic name", name, 128, false)?
+    validate_insert_options(kind, options)?
+    if options.unique is .Some(_) {
+        fail .InvalidConfig("PeriodicJob manages tick deduplication via blood_job_periodic_ticks; do not set options.unique")
     }
     let parsed = schedule.CronSchedule.parse(cron_expr) catch { e => fail .Cron(e) }
     PeriodicJob {
@@ -30,50 +41,33 @@ pub fn PeriodicJob.new<T: std.Json>(
     }
 }
 
-/// Enqueue any periodic jobs that have a UTC cron tick in `(last_tick_ns, now_ns]`.
-/// Uses a deterministic unique key per `(periodic_name, fire_at_ns)` so concurrent schedulers
-/// never double-enqueue the same cron firing.
+/// Enqueue up to `max_ticks` periodic job firings in `(last_tick_ns, now_ns]`.
+/// Uses `blood_job_periodic_ticks` (`PRIMARY KEY (periodic_name, fire_at_ns)`) with
+/// `INSERT ... ON CONFLICT DO NOTHING RETURNING` so concurrent schedulers never double-enqueue,
+/// and pruning completed jobs never allows historical ticks to replay.
 pub fn enqueue_due_periodic(
     periodic_jobs: [PeriodicJob],
     last_tick_ns: i64,
     now_ns: i64,
-) -> Vec<InsertResult> needs { sql.Db } fails { Error } {
-    let out: Vec<InsertResult> = []
-    if now_ns <= last_tick_ns {
+    max_ticks: u64,
+) -> Vec<PeriodicTickResult> needs { sql.Db } fails { Error } {
+    let out: Vec<PeriodicTickResult> = []
+    if now_ns <= last_tick_ns || max_ticks == 0 {
         return out
     }
+    let emitted: u64 = 0
     for pj in periodic_jobs {
         let cursor = last_tick_ns
-        while cursor < now_ns {
+        while cursor < now_ns && emitted < max_ticks {
             match pj.cron.next_after_utc(cursor) {
                 .None => break
                 .Some(fire_at) => {
-                    if fire_at > now_ns {
+                    if fire_at <= cursor || fire_at > now_ns {
                         break
                     }
-                    let u_opts = UniqueOptions {
-                        period_ns: 0
-                        by_args: true
-                        by_queue: true
-                        states: [
-                            .Available, .Scheduled, .Running,
-                            .Retryable, .Completed, .Discarded, .Cancelled
-                        ]
-                    }
-                    let tags = pj.options.tags.clone()
-                    tags.push("periodic:${pj.name}:${fire_at}")
-                    let opts = InsertOptions {
-                        queue: pj.options.queue.clone()
-                        priority: pj.options.priority
-                        max_attempts: pj.options.max_attempts
-                        scheduled_at_ns: .Some(fire_at)
-                        unique: .Some(u_opts)
-                        tags: tags
-                    }
-                    // Include fire_at in unique key via deterministic wrapper tag in args?
-                    // Better: use unique_key with fire_at via dedicated periodic insert.
-                    let res = insert_periodic_tick(pj.name, fire_at, pj.kind, pj.args_json, opts, now_ns)?
+                    let res = reserve_and_insert_tick(pj, fire_at, now_ns)?
                     out.push(move res)
+                    emitted += 1
                     cursor = fire_at
                 }
             }
@@ -82,44 +76,40 @@ pub fn enqueue_due_periodic(
     out
 }
 
-priv fn insert_periodic_tick(
-    periodic_name: str,
+priv fn reserve_and_insert_tick(
+    pj: PeriodicJob,
     fire_at_ns: i64,
-    kind: str,
-    args_json: str,
-    opts: InsertOptions,
     now_ns: i64,
-) -> InsertResult needs { sql.Db } fails { Error } {
-    let key = "periodic:${periodic_name}:${fire_at_ns}"
-    let tags_json = encode_tags(opts.tags.view_of())
-    let scheduled_at = if fire_at_ns > now_ns { fire_at_ns } else { now_ns }
-    let state_str = if scheduled_at > now_ns { "scheduled" } else { "available" }
+) -> PeriodicTickResult needs { sql.Db } fails { Error } {
+    let tags = pj.options.tags.clone()
+    tags.push("periodic:${pj.name}:${fire_at_ns}")
+    let opts = InsertOptions {
+        queue: pj.options.queue.clone()
+        priority: pj.options.priority
+        max_attempts: pj.options.max_attempts
+        scheduled_at_ns: .Some(fire_at_ns)
+        unique: .None
+        tags: tags
+    }
     try {
         sql.tx { tx =>
-            let existing = tx.query_opt<JobRow>(sql"""
-                SELECT id, kind, queue, args_json, state, priority, attempt, max_attempts,
-                       scheduled_at_ns, created_at_ns, attempted_at_ns, completed_at_ns,
-                       lease_until_ns, worker_id, unique_key, unique_until_ns, last_error, tags_json
-                FROM blood_jobs
-                WHERE unique_key = $key
-                LIMIT 1
+            let reserved = tx.returning_opt<IdRow>(sql"""
+                INSERT INTO blood_job_periodic_ticks (periodic_name, fire_at_ns, job_id)
+                VALUES (${pj.name}, $fire_at_ns, NULL)
+                ON CONFLICT (periodic_name, fire_at_ns) DO NOTHING
+                RETURNING fire_at_ns AS id
             """) catch { e => fail .Sql(e) }
-            if existing is .Some(r) {
-                return InsertResult { job: job_from_row(r)?, duplicate: true }
+            if reserved is .None {
+                return .AlreadyFired { periodic_name: pj.name.clone(), fire_at_ns: fire_at_ns }
             }
-            let row = tx.returning_one<JobRow>(sql"""
-                INSERT INTO blood_jobs (
-                    kind, queue, args_json, state, priority, attempt, max_attempts,
-                    scheduled_at_ns, created_at_ns, unique_key, unique_until_ns, tags_json
-                ) VALUES (
-                    $kind, ${opts.queue}, $args_json, $state_str, ${opts.priority}, 0, ${opts.max_attempts},
-                    $scheduled_at, $now_ns, $key, NULL, $tags_json
-                )
-                RETURNING id, kind, queue, args_json, state, priority, attempt, max_attempts,
-                          scheduled_at_ns, created_at_ns, attempted_at_ns, completed_at_ns,
-                          lease_until_ns, worker_id, unique_key, unique_until_ns, last_error, tags_json
+            let inserted = insert_raw_in(tx, pj.kind, pj.args_json, opts, now_ns)?
+            let jid = inserted.job.id
+            let _ = tx.exec(sql"""
+                UPDATE blood_job_periodic_ticks
+                SET job_id = $jid
+                WHERE periodic_name = ${pj.name} AND fire_at_ns = $fire_at_ns
             """) catch { e => fail .Sql(e) }
-            InsertResult { job: job_from_row(row)?, duplicate: false }
+            .Enqueued(inserted.job)
         }?
     } catch {
         Error.Sql(e) => fail .Sql(e)
@@ -128,7 +118,10 @@ priv fn insert_periodic_tick(
         Error.Schedule(e) => fail .Schedule(e)
         Error.InvalidConfig(m) => fail .InvalidConfig(m)
         Error.InvalidState(m) => fail .InvalidState(m)
+        Error.InvalidDuration(m) => fail .InvalidDuration(m)
+        Error.InvalidJson(m) => fail .InvalidJson(m)
         Error.UnsupportedDialect(d) => fail .UnsupportedDialect(d)
+        Error.LostLease => fail .LostLease
         Error.NotFound => fail .NotFound
         e => fail .Sql(e)
     }

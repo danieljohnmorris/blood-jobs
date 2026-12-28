@@ -1,13 +1,11 @@
 namespace jobs
 
-priv const JOB_COLS: str = "id, kind, queue, args_json, state, priority, attempt, max_attempts, scheduled_at_ns, created_at_ns, attempted_at_ns, completed_at_ns, lease_until_ns, worker_id, unique_key, unique_until_ns, last_error, tags_json"
-
 /// Current wall-clock UTC time in nanoseconds since the Unix epoch.
 pub fn now_utc_ns() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns
 }
 
-/// Compute a deterministic hex uniqueness key from `(kind, queue, args_json)` using XXH64.
+/// Compute a deterministic uniqueness key from `(kind, queue, args_json)` using XXH64.
 pub fn compute_unique_key(kind: str, queue: str, args_json: str, opts: UniqueOptions) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str(kind)
@@ -25,15 +23,27 @@ pub fn compute_unique_key(kind: str, queue: str, args_json: str, opts: UniqueOpt
 }
 
 priv fn validate_insert_options(kind: str, opts: InsertOptions) fails { Error } {
-    if kind.is_empty() {
-        fail .InvalidConfig("job kind must not be empty")
+    validate_text("kind", kind, 256, false)?
+    validate_text("queue", opts.queue, 128, false)?
+    if opts.max_attempts <= 0 || opts.max_attempts > MAX_ATTEMPTS_LIMIT {
+        fail .InvalidConfig("max_attempts must be in 1..=$MAX_ATTEMPTS_LIMIT")
     }
-    if opts.queue.is_empty() {
-        fail .InvalidConfig("job queue must not be empty")
+    if opts.unique is .Some(u) {
+        if u.period_ns < 0 {
+            fail .InvalidDuration("unique period_ns must be >= 0")
+        }
+        if u.states.is_empty() {
+            fail .InvalidConfig("unique states must not be empty")
+        }
     }
-    if opts.max_attempts <= 0 {
-        fail .InvalidConfig("max_attempts must be > 0")
+    for t in opts.tags {
+        validate_text("tag", t, 128, false)?
     }
+}
+
+priv fn validate_raw_json(args_json: str) fails { Error } {
+    validate_text("args_json", args_json, 1_048_576, false)?
+    let _ = std.json.format_pretty(args_json) catch { e => fail .Json(e) }
 }
 
 priv fn encode_tags(tags: [str]) -> str {
@@ -44,16 +54,18 @@ priv fn encode_tags(tags: [str]) -> str {
     std.json.encode(v)
 }
 
-priv fn state_matches_any(s: JobState, states: [JobState]) -> bool {
-    for candidate in states {
-        if s == candidate {
-            return true
+priv fn has_state(states: [JobState], target: JobState) -> i64 {
+    for s in states {
+        if s == target {
+            return 1
         }
     }
-    false
+    0
 }
 
 /// Insert a raw JSON job payload at an explicit `now_ns` inside an existing `sql.Tx`.
+/// Serializes uniqueness decisions via `blood_job_unique_keys` and applies state/expiry
+/// filters directly in SQL.
 pub fn insert_raw_in(
     tx: sql.Tx,
     kind: str,
@@ -62,6 +74,7 @@ pub fn insert_raw_in(
     now_ns: i64,
 ) -> InsertResult needs { sql.Db } fails { Error } {
     validate_insert_options(kind, opts)?
+    validate_raw_json(args_json)?
     let scheduled_at = opts.scheduled_at_ns ?? now_ns
     let initial_state: JobState = if scheduled_at > now_ns { .Scheduled } else { .Available }
     let tags_json = encode_tags(opts.tags.view_of())
@@ -70,26 +83,62 @@ pub fn insert_raw_in(
         .None => .None
         .Some(u) => {
             let key = compute_unique_key(kind, opts.queue, args_json, u)
-            let existing_rows = tx.query_as<JobRow>(sql"""
+            // Serialize concurrent transactions targeting the same uniqueness key.
+            tx.exec(sql"""
+                INSERT INTO blood_job_unique_keys (unique_key)
+                VALUES ($key)
+                ON CONFLICT (unique_key) DO NOTHING
+            """) catch { e => fail .Sql(e) }
+            match sql.Db.dialect() {
+                .Postgres => {
+                    let _ = tx.scalar_opt<str>(sql"""
+                        SELECT unique_key
+                        FROM blood_job_unique_keys
+                        WHERE unique_key = $key
+                        FOR UPDATE
+                    """) catch { e => fail .Sql(e) }
+                }
+                .Sqlite => {
+                    // Ensure write lock is held before reading existing rows.
+                    let _ = tx.exec(sql"""
+                        UPDATE blood_job_unique_keys
+                        SET unique_key = unique_key
+                        WHERE unique_key = $key
+                    """) catch { e => fail .Sql(e) }
+                }
+                other => fail .UnsupportedDialect(other)
+            }
+
+            let m_avail = has_state(u.states.view_of(), .Available)
+            let m_sched = has_state(u.states.view_of(), .Scheduled)
+            let m_run = has_state(u.states.view_of(), .Running)
+            let m_comp = has_state(u.states.view_of(), .Completed)
+            let m_retry = has_state(u.states.view_of(), .Retryable)
+            let m_disc = has_state(u.states.view_of(), .Discarded)
+            let m_canc = has_state(u.states.view_of(), .Cancelled)
+
+            let existing = tx.query_opt<JobRow>(sql"""
                 SELECT id, kind, queue, args_json, state, priority, attempt, max_attempts,
-                       scheduled_at_ns, created_at_ns, attempted_at_ns, completed_at_ns,
-                       lease_until_ns, worker_id, unique_key, unique_until_ns, last_error, tags_json
+                       claim_generation, snooze_count, scheduled_at_ns, created_at_ns,
+                       attempted_at_ns, completed_at_ns, lease_until_ns, worker_id,
+                       unique_key, unique_until_ns, last_error, tags_json
                 FROM blood_jobs
                 WHERE unique_key = $key
+                  AND (
+                      ($m_avail = 1 AND state = 'available')
+                      OR ($m_sched = 1 AND state = 'scheduled')
+                      OR ($m_run = 1 AND state = 'running')
+                      OR ($m_comp = 1 AND state = 'completed')
+                      OR ($m_retry = 1 AND state = 'retryable')
+                      OR ($m_disc = 1 AND state = 'discarded')
+                      OR ($m_canc = 1 AND state = 'cancelled')
+                  )
+                  AND (unique_until_ns IS NULL OR unique_until_ns > $now_ns)
                 ORDER BY id DESC
-                LIMIT 16
+                LIMIT 1
             """) catch { e => fail .Sql(e) }
-            for row in existing_rows {
-                let existing = job_from_row(row)?
-                if state_matches_any(existing.state, u.states.view_of()) {
-                    let still_active = match existing.unique_until_ns {
-                        .None => true
-                        .Some(until) => until > now_ns
-                    }
-                    if still_active {
-                        return InsertResult { job: existing, duplicate: true }
-                    }
-                }
+            if existing is .Some(r) {
+                return InsertResult { job: job_from_row(r)?, duplicate: true }
             }
             .Some(key)
         }
@@ -97,21 +146,28 @@ pub fn insert_raw_in(
 
     let unique_until_ns: Option<i64> = match opts.unique {
         .None => .None
-        .Some(u) => if u.period_ns > 0 { .Some(now_ns + u.period_ns) } else { .None }
+        .Some(u) => if u.period_ns > 0 {
+            .Some(checked_add_ns(now_ns, u.period_ns)?)
+        } else {
+            .None
+        }
     }
 
     let state_str = initial_state.as_str()
     let row = tx.returning_one<JobRow>(sql"""
         INSERT INTO blood_jobs (
             kind, queue, args_json, state, priority, attempt, max_attempts,
-            scheduled_at_ns, created_at_ns, unique_key, unique_until_ns, tags_json
+            claim_generation, snooze_count, scheduled_at_ns, created_at_ns,
+            unique_key, unique_until_ns, tags_json
         ) VALUES (
             $kind, ${opts.queue}, $args_json, $state_str, ${opts.priority}, 0, ${opts.max_attempts},
-            $scheduled_at, $now_ns, $unique_key, $unique_until_ns, $tags_json
+            0, 0, $scheduled_at, $now_ns,
+            $unique_key, $unique_until_ns, $tags_json
         )
         RETURNING id, kind, queue, args_json, state, priority, attempt, max_attempts,
-                  scheduled_at_ns, created_at_ns, attempted_at_ns, completed_at_ns,
-                  lease_until_ns, worker_id, unique_key, unique_until_ns, last_error, tags_json
+                  claim_generation, snooze_count, scheduled_at_ns, created_at_ns,
+                  attempted_at_ns, completed_at_ns, lease_until_ns, worker_id,
+                  unique_key, unique_until_ns, last_error, tags_json
     """) catch { e => fail .Sql(e) }
     let job = job_from_row(row)?
     InsertResult { job: job, duplicate: false }
@@ -148,7 +204,10 @@ pub fn insert_with<T: std.Json>(
         Error.Schedule(e) => fail .Schedule(e)
         Error.InvalidConfig(m) => fail .InvalidConfig(m)
         Error.InvalidState(m) => fail .InvalidState(m)
+        Error.InvalidDuration(m) => fail .InvalidDuration(m)
+        Error.InvalidJson(m) => fail .InvalidJson(m)
         Error.UnsupportedDialect(d) => fail .UnsupportedDialect(d)
+        Error.LostLease => fail .LostLease
         Error.NotFound => fail .NotFound
         e => fail .Sql(e)
     }
@@ -183,8 +242,9 @@ pub fn insert_many_in<T: std.Json>(
 pub fn get(id: i64) -> Option<Job> needs { sql.Db } fails { Error } {
     let row = sql"""
         SELECT id, kind, queue, args_json, state, priority, attempt, max_attempts,
-               scheduled_at_ns, created_at_ns, attempted_at_ns, completed_at_ns,
-               lease_until_ns, worker_id, unique_key, unique_until_ns, last_error, tags_json
+               claim_generation, snooze_count, scheduled_at_ns, created_at_ns,
+               attempted_at_ns, completed_at_ns, lease_until_ns, worker_id,
+               unique_key, unique_until_ns, last_error, tags_json
         FROM blood_jobs
         WHERE id = $id
     """.query_opt<JobRow>() catch { e => fail .Sql(e) }
@@ -194,12 +254,20 @@ pub fn get(id: i64) -> Option<Job> needs { sql.Db } fails { Error } {
     }
 }
 
-/// Cancel a non-terminal job by ID. Returns `true` if a row was cancelled.
+/// Administratively cancel a non-terminal job by ID.
+/// Note: For a `.Running` job, cancellation prevents subsequent fenced acknowledgments from
+/// succeeding, but already-started external side effects in a handler are best-effort.
+/// Returns `true` if a row was cancelled.
 pub fn cancel(id: i64, reason: str) -> bool needs { sql.Db, std.sys.Clock } fails { Error } {
     let now_ns = now_utc_ns()
+    let clean_reason = sanitize_error_text(reason)
     let n = sql"""
         UPDATE blood_jobs
-        SET state = 'cancelled', completed_at_ns = $now_ns, lease_until_ns = NULL, last_error = $reason
+        SET state = 'cancelled',
+            completed_at_ns = $now_ns,
+            lease_until_ns = NULL,
+            worker_id = NULL,
+            last_error = $clean_reason
         WHERE id = $id AND state IN ('available', 'scheduled', 'retryable', 'running')
     """.exec() catch { e => fail .Sql(e) }
     n > 0
@@ -217,13 +285,20 @@ pub fn count_in_queue(queue: str, state: JobState) -> i64 needs { sql.Db } fails
     sql"SELECT count(*) FROM blood_jobs WHERE queue = $queue AND state = $s".scalar<i64>() catch { e => fail .Sql(e) }
 }
 
-/// List jobs in a given state ordered by newest first.
+/// List jobs in a given state ordered by newest first (`0 <= limit <= 10_000`).
 pub fn list_by_state(state: JobState, limit: i64) -> Vec<Job> needs { sql.Db } fails { Error } {
+    if limit < 0 || limit > 10_000 {
+        fail .InvalidConfig("list_by_state limit must be in 0..=10000")
+    }
+    if limit == 0 {
+        return []
+    }
     let s = state.as_str()
     let rows = sql"""
         SELECT id, kind, queue, args_json, state, priority, attempt, max_attempts,
-               scheduled_at_ns, created_at_ns, attempted_at_ns, completed_at_ns,
-               lease_until_ns, worker_id, unique_key, unique_until_ns, last_error, tags_json
+               claim_generation, snooze_count, scheduled_at_ns, created_at_ns,
+               attempted_at_ns, completed_at_ns, lease_until_ns, worker_id,
+               unique_key, unique_until_ns, last_error, tags_json
         FROM blood_jobs
         WHERE state = $s
         ORDER BY id DESC
@@ -236,13 +311,26 @@ pub fn list_by_state(state: JobState, limit: i64) -> Vec<Job> needs { sql.Db } f
     out
 }
 
-/// Delete terminal jobs (`completed`, `discarded`, `cancelled`) finished before `older_than_ns`.
-/// Returns the number of deleted rows.
-pub fn prune_terminal(older_than_ns: i64) -> i64 needs { sql.Db } fails { Error } {
+/// Delete up to `limit` terminal jobs (`completed`, `discarded`, `cancelled`) finished strictly
+/// before `older_than_ns` (`completed_at_ns < older_than_ns`).
+/// Periodic firing reservations in `blood_job_periodic_ticks` are preserved independently.
+pub fn prune_terminal(older_than_ns: i64, limit: i64) -> i64 needs { sql.Db } fails { Error } {
+    if limit < 0 || limit > 100_000 {
+        fail .InvalidConfig("prune_terminal limit must be in 0..=100000")
+    }
+    if limit == 0 {
+        return 0
+    }
     sql"""
         DELETE FROM blood_jobs
-        WHERE state IN ('completed', 'discarded', 'cancelled')
-          AND completed_at_ns IS NOT NULL
-          AND completed_at_ns <= $older_than_ns
+        WHERE id IN (
+            SELECT id
+            FROM blood_jobs
+            WHERE state IN ('completed', 'discarded', 'cancelled')
+              AND completed_at_ns IS NOT NULL
+              AND completed_at_ns < $older_than_ns
+            ORDER BY completed_at_ns ASC, id ASC
+            LIMIT $limit
+        )
     """.exec() catch { e => fail .Sql(e) }
 }

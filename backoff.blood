@@ -5,7 +5,7 @@ namespace jobs
 pub enum BackoffPolicy {
     /// Constant delay in nanoseconds between retries.
     Fixed(u64),
-    /// Exponential backoff starting at `base_ns`, capped at `max_ns`, with deterministic jitter.
+    /// Exponential backoff starting at `base_ns`, capped at `max_ns`, with deterministic full jitter.
     Exponential {
         base_ns: u64,
         max_ns: u64,
@@ -21,31 +21,39 @@ pub fn BackoffPolicy.default() -> BackoffPolicy {
     }
 }
 
-/// Compute the retry delay in nanoseconds for a job's `attempt` (1-indexed).
-/// Uses `pkg/schedule` for exponential growth, capping, and full jitter.
-pub fn compute_retry_delay_ns(policy: BackoffPolicy, attempt: i64, job_id: i64) -> i64 {
+/// Validate a `BackoffPolicy` up front so invalid bounds never silently normalize or overflow.
+pub fn BackoffPolicy.validate(policy: BackoffPolicy) fails { Error } {
+    match policy {
+        .Fixed(d) => {
+            let _ = checked_u64_to_i64_ns(d)?
+        }
+        .Exponential { base_ns, max_ns, .. } => {
+            if base_ns == 0 {
+                fail .InvalidConfig("exponential backoff base_ns must be > 0")
+            }
+            if max_ns < base_ns {
+                fail .InvalidConfig("exponential backoff max_ns must be >= base_ns")
+            }
+            let _ = checked_u64_to_i64_ns(max_ns)?
+        }
+    }
+}
+
+/// Compute the retry delay in nanoseconds for a job's `attempt` (1-indexed) in O(1) time.
+/// Uses `schedule.sat_shl_u64` + `schedule.sample_inclusive` so large attempts never allocate
+/// or scale linearly.
+pub fn compute_retry_delay_ns(policy: BackoffPolicy, attempt: i64, job_id: i64) -> i64 fails { Error } {
+    policy.validate()?
     let step_idx: u64 = if attempt <= 1 { 0 } else { (attempt - 1).to_u64() }
     match policy {
-        .Fixed(d) => d.to_i64()
+        .Fixed(d) => checked_u64_to_i64_ns(d)?
         .Exponential { base_ns, max_ns, jitter_seed } => {
-            let base = if base_ns == 0 { schedule.ms(100) } else { base_ns }
-            let cap = if max_ns < base { base } else { max_ns }
-            let sched_res = try {
-                let s0 = schedule.exponential(base)
-                let s1 = s0.capped(cap)?
-                s1.jittered(.Full)?
-            }
-            match sched_res {
-                .Err(_) => cap.to_i64()
-                .Ok(s) => {
-                    let seed = std.hash.mix64(jitter_seed ^ job_id.to_u64() ^ std.hash.mix64(step_idx))
-                    let steps = schedule.dry_run(s, 0, step_idx + 1, seed)
-                    match steps.get_cloned(step_idx) {
-                        .Some(.Continue { delay_ns, .. }) => delay_ns.to_i64()
-                        _ => cap.to_i64()
-                    }
-                }
-            }
+            let shift: u64 = if step_idx > 63 { 63 } else { step_idx }
+            let raw = schedule.sat_shl_u64(base_ns, shift)
+            let ceiling = if raw > max_ns { max_ns } else { raw }
+            let word = std.hash.mix64(jitter_seed ^ job_id.to_u64() ^ std.hash.mix64(step_idx))
+            let sampled = schedule.sample_inclusive(0, ceiling, word)
+            checked_u64_to_i64_ns(sampled)?
         }
     }
 }
