@@ -1,5 +1,8 @@
 namespace jobs
 
+/// Minimum supported worker lease duration in milliseconds so renewal scheduling stays viable.
+pub const MIN_LEASE_MS: u64 = 50
+
 /// Per-queue worker configuration.
 @derive(Eq, Show)
 pub struct QueueConfig {
@@ -9,7 +12,7 @@ pub struct QueueConfig {
     pub lease_ms: u64,
     /// Maximum jobs claimed per poll (must be in `1..=concurrency` so jobs never sit unstarted burning lease).
     pub batch_size: i64,
-    /// How often the coordinator runs bounded `rescue_stuck` (0 disables automatic rescue).
+    /// How often the coordinator runs bounded queue-scoped `rescue_stuck_in_queue` (0 disables).
     pub rescue_interval_ms: u64,
 }
 
@@ -32,8 +35,8 @@ pub fn QueueConfig.validate(qcfg: QueueConfig) fails { Error } {
     if qcfg.poll_interval_ms == 0 {
         fail .InvalidConfig("poll_interval_ms must be > 0")
     }
-    if qcfg.lease_ms == 0 {
-        fail .InvalidConfig("lease_ms must be > 0")
+    if qcfg.lease_ms < MIN_LEASE_MS {
+        fail .InvalidConfig("lease_ms must be >= $MIN_LEASE_MS")
     }
     if qcfg.batch_size <= 0 || qcfg.batch_size.to_u64() > qcfg.concurrency {
         fail .InvalidConfig("batch_size must be in 1..=concurrency")
@@ -45,8 +48,8 @@ pub fn QueueConfig.validate(qcfg: QueueConfig) fails { Error } {
     }
 }
 
-/// Truthful aggregate execution statistics returned by `drain_queue` and `run_queue_until_cancelled`.
-/// Counters only increment on confirmed database transitions.
+/// Truthful aggregate execution statistics returned by `drain_queue_at` and `run_queue_until_cancelled`.
+/// Counters only increment on confirmed database transitions or observed errors.
 @derive(Eq, Show)
 pub struct RunStats {
     pub claimed: u64,
@@ -57,6 +60,9 @@ pub struct RunStats {
     pub cancelled: u64,
     pub lost_leases: u64,
     pub ack_errors: u64,
+    pub claim_errors: u64,
+    pub heartbeat_errors: u64,
+    pub rescue_errors: u64,
     pub heartbeats: u64,
     pub rescued: u64,
 }
@@ -71,6 +77,9 @@ pub fn RunStats.zero() -> RunStats {
         cancelled: 0
         lost_leases: 0
         ack_errors: 0
+        claim_errors: 0
+        heartbeat_errors: 0
+        rescue_errors: 0
         heartbeats: 0
         rescued: 0
     }
@@ -79,7 +88,10 @@ pub fn RunStats.zero() -> RunStats {
 /// Execution context passed to concurrent `Handler.handle` invocations.
 pub struct JobContext {
     pub lease: Lease,
+    /// Pool-wide graceful shutdown token.
     pub cancel: std.tasks.CancelToken,
+    /// Per-execution cancellation token: cancelled immediately if lease renewal fails or ownership is lost.
+    pub exec_cancel: std.tasks.CancelToken,
 }
 
 /// Thread-safe job handler trait for concurrent worker pools.
@@ -87,14 +99,26 @@ pub trait Handler {
     fn handle(h: Self, ctx: JobContext, job: Job) -> Outcome
 }
 
-priv struct WorkItem {
+priv linear struct WorkItem {
     pub lease: Lease,
     pub job: Job,
+    pub exec_cancel: std.tasks.CancelSource,
 }
 
 priv struct CompletedWork {
     pub lease: Lease,
     pub outcome: Outcome,
+}
+
+priv linear struct InFlightEntry {
+    pub lease: Lease,
+    pub exec_cancel: std.tasks.CancelSource,
+}
+
+priv fn InFlightEntry.close(move e: InFlightEntry) {
+    let InFlightEntry { lease, exec_cancel } = e
+    let _ = lease
+    exec_cancel.close()
 }
 
 priv fn apply_outcome(
@@ -124,7 +148,6 @@ priv fn apply_outcome(
 }
 
 /// Deterministic single-step helper: claim and execute at most one due job from `queue` at `now_ns`.
-/// Returns `Option<TransitionResult>` so callers observe `.LostLease` truthfully if ownership changed.
 pub fn process_one_at(
     queue: str,
     worker_id: str,
@@ -147,7 +170,6 @@ pub fn process_one_at(
 }
 
 /// Deterministic drain helper: synchronously drain up to `max_jobs` due jobs from `queue` at `now_ns`.
-/// Ideal for zero-infra unit testing with `sql.sqlite.Memory`.
 pub fn drain_queue_at(
     queue: str,
     worker_id: str,
@@ -176,33 +198,28 @@ pub fn drain_queue_at(
     stats
 }
 
-priv fn remove_in_flight(mut in_flight: Vec<Lease>, job_id: i64, gen: i64) {
-    let idx: Option<u64> = .None
-    for i in 0..in_flight.len() {
-        if in_flight[i].job_id == job_id && in_flight[i].claim_generation == gen {
-            idx = .Some(i)
-            break
+priv fn remove_in_flight(move in_flight: Vec<InFlightEntry>, job_id: i64, gen: i64) -> Vec<InFlightEntry> {
+    let kept = Vec.new_linear<InFlightEntry>()
+    in_flight.drain_with { move e =>
+        if e.lease.job_id == job_id && e.lease.claim_generation == gen {
+            e.close()
+        } else {
+            kept.push_linear(move e)
         }
     }
-    if idx is .Some(pos) {
-        let last = in_flight.len() - 1
-        if pos != last {
-            in_flight[pos] = in_flight[last].clone()
-        }
-        let _ = in_flight.pop() catch { NotFound {} => Lease { job_id: 0, claim_generation: 0, worker_id: "", lease_until_ns: 0 } }
-    }
+    kept
 }
 
 /// Run a supervised concurrent queue worker until `cancel` is triggered.
 ///
-/// - Claims only up to available concurrency slots (`concurrency - in_flight.len()`), never
-///   queuing claimed jobs behind a batch barrier.
-/// - Dispatches each job in its own `std.tasks` `fork`, passing `JobContext { lease, cancel }`.
-/// - Persists each outcome immediately as its handler finishes (an acknowledgment failure on one
-///   job increments `stats.ack_errors` without stranding other in-flight jobs).
-/// - Automatically renews active leases (`heartbeat`) every `lease_ms / 3`.
-/// - Periodically runs bounded `rescue_stuck` if `rescue_interval_ms > 0`.
-/// - Stops claiming on `cancel` and drains all in-flight jobs before returning.
+/// - Claims only up to available concurrency slots (`concurrency - in_flight.len()`), sampling a
+///   fresh `now_utc_ns()` immediately before claiming.
+/// - Dispatches work to a fixed pool of `concurrency` worker forks with `JobContext { lease, cancel, exec_cancel }`.
+/// - Persists each outcome immediately as its handler finishes.
+/// - Automatically renews active leases (`heartbeat`) on a deadline-aware schedule (`lease_ms / 3`),
+///   cancelling that execution's `exec_cancel` token immediately if lease ownership is lost.
+/// - Periodically runs bounded queue-scoped `rescue_stuck_in_queue` if `rescue_interval_ms > 0`.
+/// - Surfaces `claim_errors`, `ack_errors`, `heartbeat_errors`, and `rescue_errors` truthfully in `RunStats`.
 pub fn run_queue_until_cancelled<H: ?Discard + std.Shareable + Handler>(
     qcfg: QueueConfig,
     worker_id: str,
@@ -216,7 +233,7 @@ pub fn run_queue_until_cancelled<H: ?Discard + std.Shareable + Handler>(
 
     let lease_ns = checked_ms_to_ns(qcfg.lease_ms)?
     let poll_ns: u64 = qcfg.poll_interval_ms * 1_000_000
-    let hb_interval_ns: i64 = if lease_ns >= 3 { lease_ns / 3 } else { 1 }
+    let hb_interval_ns: i64 = lease_ns / 3
     let rescue_interval_ns: i64 = if qcfg.rescue_interval_ms > 0 {
         checked_ms_to_ns(qcfg.rescue_interval_ms)?
     } else {
@@ -228,13 +245,11 @@ pub fn run_queue_until_cancelled<H: ?Discard + std.Shareable + Handler>(
     let work_sink = work_ch.sink()
     let done_ch = std.sync.Channel.new<CompletedWork>(qcfg.concurrency * 2)
     let done_sink = done_ch.sink()
-    let in_flight: Vec<Lease> = []
+    let in_flight = Vec.new_linear<InFlightEntry>()
     let last_hb_ns = now_utc_ns()
     let last_rescue_ns = last_hb_ns
 
     scope {
-        // Spawn a fixed pool of `qcfg.concurrency` worker tasks reading from `work_ch`
-        // and sending completions back to the coordinator on `done_ch`.
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _w in 0..qcfg.concurrency {
             let t = fork {
@@ -242,9 +257,15 @@ pub fn run_queue_until_cancelled<H: ?Discard + std.Shareable + Handler>(
                 defer std.sync.Sink.release(move s)
                 while true {
                     let item = work_ch.recv() catch { std.sync.ChannelClosed {} => break }
-                    let ctx = JobContext { lease: item.lease.clone(), cancel: cancel }
-                    let out = handler.handle(ctx, item.job)
-                    match s.send(CompletedWork { lease: item.lease, outcome: out }) {
+                    let WorkItem { lease, job, exec_cancel } = item
+                    defer exec_cancel.close()
+                    let ctx = JobContext {
+                        lease: lease.clone()
+                        cancel: cancel
+                        exec_cancel: exec_cancel.token()
+                    }
+                    let out = handler.handle(ctx, job)
+                    match s.send(CompletedWork { lease: lease, outcome: out }) {
                         .Ok(()) => {}
                         .Err(_) => {}
                     }
@@ -260,7 +281,7 @@ pub fn run_queue_until_cancelled<H: ?Discard + std.Shareable + Handler>(
                 match done_ch.try_recv() {
                     .Ok(done) => {
                         progressed = true
-                        remove_in_flight(mut in_flight, done.lease.job_id, done.lease.claim_generation)
+                        in_flight = remove_in_flight(move in_flight, done.lease.job_id, done.lease.claim_generation)
                         let ack_now = now_utc_ns()
                         let ack_res = try {
                             apply_outcome(done.lease, done.outcome, backoff, ack_now, mut stats)?
@@ -273,48 +294,94 @@ pub fn run_queue_until_cancelled<H: ?Discard + std.Shareable + Handler>(
                 }
             }
 
-            let now_ns = now_utc_ns()
+            let maint_now = now_utc_ns()
 
-            // 2. Heartbeat all live in-flight leases every lease_ns / 3.
-            if !in_flight.is_empty() && now_ns - last_hb_ns >= hb_interval_ns {
-                last_hb_ns = now_ns
+            // 2. Heartbeat all live in-flight leases every lease_ns / 3, sampling a fresh
+            // timestamp per renewal so an expired lease can never be resurrected by a stale sweep time.
+            if !in_flight.is_empty() && maint_now - last_hb_ns >= hb_interval_ns {
+                last_hb_ns = maint_now
                 for i in 0..in_flight.len() {
+                    let hb_now = now_utc_ns()
+                    if hb_now >= in_flight[i].lease.lease_until_ns {
+                        in_flight[i].exec_cancel.cancel()
+                        continue
+                    }
                     let hb_res = try {
-                        heartbeat(in_flight[i].clone(), lease_ns, now_ns)?
+                        heartbeat(in_flight[i].lease, lease_ns, hb_now)?
                     }
-                    if hb_res is .Ok(.Some(updated)) {
-                        in_flight[i] = updated
-                        stats.heartbeats += 1
+                    match hb_res {
+                        .Ok(.Some(updated)) => {
+                            in_flight[i].lease = updated
+                            stats.heartbeats += 1
+                        }
+                        .Ok(.None) => {
+                            in_flight[i].exec_cancel.cancel()
+                        }
+                        .Err(_) => {
+                            stats.heartbeat_errors += 1
+                            if now_utc_ns() >= in_flight[i].lease.lease_until_ns {
+                                in_flight[i].exec_cancel.cancel()
+                            }
+                        }
                     }
                 }
             }
 
-            // 3. Periodic bounded crash rescue.
-            if rescue_interval_ns > 0 && now_ns - last_rescue_ns >= rescue_interval_ns {
-                last_rescue_ns = now_ns
-                let r_res = try { rescue_stuck(now_ns, 100, backoff)? }
-                if r_res is .Ok(n) {
-                    stats.rescued += n
+            // 3. Periodic bounded queue-scoped crash rescue.
+            if rescue_interval_ns > 0 && maint_now - last_rescue_ns >= rescue_interval_ns {
+                let rescue_now = now_utc_ns()
+                last_rescue_ns = rescue_now
+                let r_res = try { rescue_stuck_in_queue(qcfg.name, rescue_now, 100, backoff)? }
+                match r_res {
+                    .Ok(rs) => {
+                        stats.rescued += rs.rescued
+                        stats.rescue_errors += rs.errors
+                    }
+                    .Err(_) => stats.rescue_errors += 1
                 }
             }
 
-            // 4. Claim only as many jobs as there are free concurrency slots (if not shutting down).
+            // 4. Sample fresh timestamp right before claiming free concurrency slots, and verify
+            // lease freshness after claim_batch returns so already-expired claims are never dispatched.
             if !cancel.is_cancelled() && in_flight.len() < qcfg.concurrency {
                 let free_slots = qcfg.concurrency - in_flight.len()
                 let want_u64 = if free_slots < qcfg.batch_size.to_u64() { free_slots } else { qcfg.batch_size.to_u64() }
+                let claim_now = now_utc_ns()
                 let claim_res = try {
-                    claim_batch(qcfg.name, worker_id, want_u64.to_i64(), lease_ns, now_ns)?
+                    claim_batch(qcfg.name, worker_id, want_u64.to_i64(), lease_ns, claim_now)?
                 }
-                if claim_res is .Ok(batch) {
-                    for job in batch {
-                        progressed = true
-                        stats.claimed += 1
-                        let .Some(lease) = job.lease() else { continue }
-                        in_flight.push(lease.clone())
-                        match work_sink.send(WorkItem { lease: lease, job: job.clone() }) {
-                            .Ok(()) => {}
-                            .Err(_) => {}
+                match claim_res {
+                    .Ok(batch) => {
+                        let dispatch_now = now_utc_ns()
+                        for job in batch {
+                            progressed = true
+                            stats.claimed += 1
+                            let .Some(lease) = job.lease() else { continue }
+                            if dispatch_now >= lease.lease_until_ns {
+                                stats.lost_leases += 1
+                                continue
+                            }
+                            let exec_src = std.tasks.CancelSource.new()
+                            let exec_worker = exec_src.share()
+                            in_flight.push_linear(InFlightEntry {
+                                lease: lease.clone()
+                                exec_cancel: move exec_src
+                            })
+                            match work_sink.send(WorkItem {
+                                lease: lease
+                                job: job.clone()
+                                exec_cancel: move exec_worker
+                            }) {
+                                .Ok(()) => {}
+                                .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                    let WorkItem { lease: _, job: _, exec_cancel: dropped_c } = item
+                                    dropped_c.close()
+                                }
+                            }
                         }
+                    }
+                    .Err(_) => {
+                        stats.claim_errors += 1
                     }
                 }
             }
@@ -323,10 +390,19 @@ pub fn run_queue_until_cancelled<H: ?Discard + std.Shareable + Handler>(
                 if in_flight.is_empty() {
                     cancel.wait_timeout(poll_ns)
                 } else {
-                    let wait_ns: u64 = if poll_ns < 5_000_000 { poll_ns } else { 5_000_000 }
+                    // Deadline-aware wait: wake in time for next heartbeat or poll tick.
+                    let now_wait = now_utc_ns()
+                    let next_hb_at = last_hb_ns + hb_interval_ns
+                    let rem_hb_ns: u64 = if next_hb_at > now_wait {
+                        (next_hb_at - now_wait).to_u64()
+                    } else {
+                        1_000_000
+                    }
+                    let wait_cap: u64 = if poll_ns < rem_hb_ns { poll_ns } else { rem_hb_ns }
+                    let wait_ns: u64 = if wait_cap < 5_000_000 { wait_cap } else { 5_000_000 }
                     let r = try { done_ch.recv_timeout(wait_ns)? }
                     if r is .Ok(done) {
-                        remove_in_flight(mut in_flight, done.lease.job_id, done.lease.claim_generation)
+                        in_flight = remove_in_flight(move in_flight, done.lease.job_id, done.lease.claim_generation)
                         let ack_now = now_utc_ns()
                         let ack_res = try {
                             apply_outcome(done.lease, done.outcome, backoff, ack_now, mut stats)?
@@ -339,13 +415,16 @@ pub fn run_queue_until_cancelled<H: ?Discard + std.Shareable + Handler>(
             }
         }
 
-        // Close work channel so all worker forks exit cleanly, then join every worker task.
         std.sync.Sink.close(work_sink)
         tasks.drain_with { move t => t.join_ok() }
     }
 
+    in_flight.drain_with { move e => e.close() }
     std.sync.Sink.release(move work_sink)
-    std.sync.Channel.release(move work_ch)
+    work_ch.close_drain { move item =>
+        let WorkItem { lease: _, job: _, exec_cancel } = item
+        exec_cancel.close()
+    }
     std.sync.Sink.close(done_sink)
     std.sync.Sink.release(move done_sink)
     std.sync.Channel.release(move done_ch)

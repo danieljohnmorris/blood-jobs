@@ -84,30 +84,19 @@ pub fn insert_raw_in(
         .Some(u) => {
             let key = compute_unique_key(kind, opts.queue, args_json, u)
             // Serialize concurrent transactions targeting the same uniqueness key.
+            // Using an actual row UPDATE (rather than SELECT ... FOR UPDATE) acquires the row lock
+            // under READ COMMITTED AND forces a write-write serialization conflict under PostgreSQL
+            // REPEATABLE READ / SERIALIZABLE, while also acquiring write ownership on SQLite.
             tx.exec(sql"""
                 INSERT INTO blood_job_unique_keys (unique_key)
                 VALUES ($key)
                 ON CONFLICT (unique_key) DO NOTHING
             """) catch { e => fail .Sql(e) }
-            match sql.Db.dialect() {
-                .Postgres => {
-                    let _ = tx.scalar_opt<str>(sql"""
-                        SELECT unique_key
-                        FROM blood_job_unique_keys
-                        WHERE unique_key = $key
-                        FOR UPDATE
-                    """) catch { e => fail .Sql(e) }
-                }
-                .Sqlite => {
-                    // Ensure write lock is held before reading existing rows.
-                    let _ = tx.exec(sql"""
-                        UPDATE blood_job_unique_keys
-                        SET unique_key = unique_key
-                        WHERE unique_key = $key
-                    """) catch { e => fail .Sql(e) }
-                }
-                other => fail .UnsupportedDialect(other)
-            }
+            let _ = tx.exec(sql"""
+                UPDATE blood_job_unique_keys
+                SET unique_key = unique_key
+                WHERE unique_key = $key
+            """) catch { e => fail .Sql(e) }
 
             let m_avail = has_state(u.states.view_of(), .Available)
             let m_sched = has_state(u.states.view_of(), .Scheduled)
