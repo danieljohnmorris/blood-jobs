@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood v0.0.26
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, lint, and test (release + memory scrub)
+        env:
+          BLOOD_RT_SCRUB: "1"
+          BLOOD_RT_NOCACHE: "1"
+        run: |
+          blood --version
+          blood pkg fetch
+          blood check
+          blood lint
+          blood test --release

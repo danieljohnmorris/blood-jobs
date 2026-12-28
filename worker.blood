@@ -1,0 +1,194 @@
+namespace jobs
+
+/// Per-queue worker configuration.
+@derive(Eq, Show)
+pub struct QueueConfig {
+    pub name: str,
+    pub concurrency: u64,
+    pub poll_interval_ms: u64,
+    pub lease_ms: u64,
+    pub batch_size: i64,
+}
+
+pub fn QueueConfig.default(name: str) -> QueueConfig {
+    QueueConfig {
+        name: name.clone()
+        concurrency: 4
+        poll_interval_ms: 100
+        lease_ms: 60_000
+        batch_size: 4
+    }
+}
+
+/// Top-level worker pool configuration.
+@derive(Eq, Show)
+pub struct WorkerConfig {
+    pub worker_id: str,
+    pub queues: Vec<QueueConfig>,
+    pub backoff: BackoffPolicy,
+    pub rescue_interval_ms: u64,
+}
+
+pub fn WorkerConfig.default(worker_id: str) -> WorkerConfig {
+    WorkerConfig {
+        worker_id: worker_id.clone()
+        queues: [QueueConfig.default("default")]
+        backoff: BackoffPolicy.default()
+        rescue_interval_ms: 30_000
+    }
+}
+
+/// Aggregate execution statistics returned by `drain_queue` and `run_workers`.
+@derive(Copy, Eq, Show)
+pub struct RunStats {
+    pub claimed: u64,
+    pub completed: u64,
+    pub retried: u64,
+    pub discarded: u64,
+    pub snoozed: u64,
+    pub cancelled: u64,
+    pub rescued: u64,
+}
+
+pub fn RunStats.zero() -> RunStats {
+    RunStats {
+        claimed: 0
+        completed: 0
+        retried: 0
+        discarded: 0
+        snoozed: 0
+        cancelled: 0
+        rescued: 0
+    }
+}
+
+priv fn apply_outcome(
+    job: Job,
+    outcome: Outcome,
+    backoff: BackoffPolicy,
+    now_ns: i64,
+    mut stats: RunStats,
+) -> JobState needs { sql.Db } fails { Error } {
+    match outcome {
+        .Ok => {
+            complete(job.id, now_ns)?
+            stats.completed += 1
+            .Completed
+        }
+        .Snooze(delay_ns) => {
+            let safe_delay = if delay_ns < 0 { 0 } else { delay_ns }
+            snooze(job.id, now_ns + safe_delay)?
+            stats.snoozed += 1
+            .Scheduled
+        }
+        .Retry(err_msg) => {
+            let next_state = fail_or_retry(job, err_msg, backoff, now_ns)?
+            if next_state == .Retryable {
+                stats.retried += 1
+            } else {
+                stats.discarded += 1
+            }
+            next_state
+        }
+        .Discard(err_msg) => {
+            discard(job.id, err_msg, now_ns)?
+            stats.discarded += 1
+            .Discarded
+        }
+        .Cancel(reason) => {
+            cancel_running(job.id, reason, now_ns)?
+            stats.cancelled += 1
+            .Cancelled
+        }
+    }
+}
+
+/// Claim and execute at most one due job from `queue` at `now_ns`.
+/// Ideal for deterministic unit tests and custom polling loops.
+pub fn process_one(
+    queue: str,
+    worker_id: str,
+    lease_ns: i64,
+    backoff: BackoffPolicy,
+    now_ns: i64,
+    dispatch: (Job) -> Outcome,
+) -> Option<JobState> needs { sql.Db } fails { Error } {
+    let claimed = claim_batch(queue, worker_id, 1, lease_ns, now_ns)?
+    if claimed.is_empty() {
+        return .None
+    }
+    let job = claimed[0].clone()
+    let outcome = dispatch(job.clone())
+    let stats = RunStats.zero()
+    let final_state = apply_outcome(job, outcome, backoff, now_ns, mut stats)?
+    .Some(final_state)
+}
+
+/// Synchronously drain up to `max_jobs` currently due jobs from `queue` at `now_ns`.
+/// Ideal for zero-infra unit testing with `sql.sqlite.Memory`.
+pub fn drain_queue(
+    queue: str,
+    worker_id: str,
+    lease_ns: i64,
+    backoff: BackoffPolicy,
+    now_ns: i64,
+    max_jobs: u64,
+    dispatch: (Job) -> Outcome,
+) -> RunStats needs { sql.Db } fails { Error } {
+    let stats = RunStats.zero()
+    while stats.claimed < max_jobs {
+        let remaining = max_jobs - stats.claimed
+        let batch_n: i64 = if remaining > 16 { 16 } else { remaining.to_i64() }
+        let batch = claim_batch(queue, worker_id, batch_n, lease_ns, now_ns)?
+        if batch.is_empty() {
+            break
+        }
+        for job in batch {
+            stats.claimed += 1
+            let outcome = dispatch(job.clone())
+            apply_outcome(job, outcome, backoff, now_ns, mut stats)?
+        }
+    }
+    stats
+}
+
+/// Thread-safe job handler trait for concurrent worker pools.
+/// Implement on any `Shareable` context struct (e.g. holding `Shared<Atomic<...>>`,
+/// `Shared<Mutex<...>>`, or config) and pass to `run_queue_until_cancelled`.
+pub trait Handler {
+    fn handle(h: Self, job: Job) -> Outcome
+}
+
+/// Run a queue worker loop until `cancel` is triggered, claiming batches on the coordinator
+/// (`sql.Db`) and executing up to `qcfg.concurrency` job handlers concurrently via
+/// `std.tasks.for_n_bounded`. Gracefully finishes any in-flight batch before returning.
+pub fn run_queue_until_cancelled<H: ?Discard + std.Shareable + Handler>(
+    qcfg: QueueConfig,
+    worker_id: str,
+    backoff: BackoffPolicy,
+    cancel: std.tasks.CancelToken,
+    handler: H,
+) -> RunStats needs { sql.Db, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let stats = RunStats.zero()
+    let lease_ns: i64 = (qcfg.lease_ms * 1_000_000).to_i64()
+    let poll_ns: u64 = qcfg.poll_interval_ms * 1_000_000
+    let max_conc: u64 = if qcfg.concurrency == 0 { 1 } else { qcfg.concurrency }
+    while !cancel.is_cancelled() {
+        let now_ns = now_utc_ns()
+        let batch = claim_batch(qcfg.name, worker_id, qcfg.batch_size, lease_ns, now_ns)?
+        if batch.is_empty() {
+            cancel.wait_timeout(poll_ns)
+        } else {
+            let n = batch.len()
+            let outcomes = std.tasks.for_n_bounded(n, max_conc, |i| {
+                handler.handle(batch[i].clone())
+            })
+            let done_ns = now_utc_ns()
+            for i in 0..n {
+                stats.claimed += 1
+                apply_outcome(batch[i].clone(), outcomes[i].clone(), backoff, done_ns, mut stats)?
+            }
+        }
+    }
+    stats
+}

@@ -1,0 +1,8 @@
+namespace jobs
+
+/// `blood-jobs` (`namespace jobs`) — River/Oban-style transactional background job queue for Blood.
+///
+/// Enqueue typed jobs atomically inside your `pkg/sql` transaction (PostgreSQL or SQLite),
+/// with `FOR UPDATE SKIP LOCKED` claiming, retries with `pkg/schedule` backoff/jitter,
+/// dead-lettering, uniqueness deduplication, cron scheduling, crash rescue, and graceful shutdown.
+pub const VERSION: str = "0.1.0"

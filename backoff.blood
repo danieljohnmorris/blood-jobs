@@ -1,0 +1,51 @@
+namespace jobs
+
+/// Retry backoff policy for failed jobs.
+@derive(Copy, Eq, Show)
+pub enum BackoffPolicy {
+    /// Constant delay in nanoseconds between retries.
+    Fixed(u64),
+    /// Exponential backoff starting at `base_ns`, capped at `max_ns`, with deterministic jitter.
+    Exponential {
+        base_ns: u64,
+        max_ns: u64,
+        jitter_seed: u64,
+    },
+}
+
+pub fn BackoffPolicy.default() -> BackoffPolicy {
+    .Exponential {
+        base_ns: schedule.secs(1)
+        max_ns: schedule.hours(1)
+        jitter_seed: 0x9e37_79b9_7f4a_7c15
+    }
+}
+
+/// Compute the retry delay in nanoseconds for a job's `attempt` (1-indexed).
+/// Uses `pkg/schedule` for exponential growth, capping, and full jitter.
+pub fn compute_retry_delay_ns(policy: BackoffPolicy, attempt: i64, job_id: i64) -> i64 {
+    let step_idx: u64 = if attempt <= 1 { 0 } else { (attempt - 1).to_u64() }
+    match policy {
+        .Fixed(d) => d.to_i64()
+        .Exponential { base_ns, max_ns, jitter_seed } => {
+            let base = if base_ns == 0 { schedule.ms(100) } else { base_ns }
+            let cap = if max_ns < base { base } else { max_ns }
+            let sched_res = try {
+                let s0 = schedule.exponential(base)
+                let s1 = s0.capped(cap)?
+                s1.jittered(.Full)?
+            }
+            match sched_res {
+                .Err(_) => cap.to_i64()
+                .Ok(s) => {
+                    let seed = std.hash.mix64(jitter_seed ^ job_id.to_u64() ^ std.hash.mix64(step_idx))
+                    let steps = schedule.dry_run(s, 0, step_idx + 1, seed)
+                    match steps.get_cloned(step_idx) {
+                        .Some(.Continue { delay_ns, .. }) => delay_ns.to_i64()
+                        _ => cap.to_i64()
+                    }
+                }
+            }
+        }
+    }
+}

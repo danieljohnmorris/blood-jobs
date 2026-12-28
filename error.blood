@@ -1,0 +1,14 @@
+namespace jobs
+
+/// Uniform error type for `jobs` queue, store, cron, and worker operations.
+@derive(Eq, Show)
+pub enum Error {
+    Sql(sql.Error),
+    Json(std.json.Bad),
+    Cron(schedule.CronError),
+    Schedule(schedule.Error),
+    InvalidConfig(str),
+    InvalidState(str),
+    UnsupportedDialect(sql.Dialect),
+    NotFound,
+}

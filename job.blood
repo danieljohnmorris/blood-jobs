@@ -1,0 +1,188 @@
+namespace jobs
+
+/// Lifecycle state of a persisted background job.
+@derive(Copy, Eq, Hash, Show)
+pub enum JobState {
+    Available,
+    Scheduled,
+    Running,
+    Completed,
+    Retryable,
+    Discarded,
+    Cancelled,
+}
+
+pub fn JobState.as_str(s: JobState) -> str {
+    match s {
+        .Available => "available"
+        .Scheduled => "scheduled"
+        .Running => "running"
+        .Completed => "completed"
+        .Retryable => "retryable"
+        .Discarded => "discarded"
+        .Cancelled => "cancelled"
+    }
+}
+
+pub fn JobState.parse(raw: str) -> JobState fails { Error } {
+    if raw == "available" { return .Available }
+    if raw == "scheduled" { return .Scheduled }
+    if raw == "running" { return .Running }
+    if raw == "completed" { return .Completed }
+    if raw == "retryable" { return .Retryable }
+    if raw == "discarded" { return .Discarded }
+    if raw == "cancelled" { return .Cancelled }
+    fail .InvalidState(raw.clone())
+}
+
+pub fn JobState.is_terminal(s: JobState) -> bool {
+    match s {
+        .Completed | .Discarded | .Cancelled => true
+        _ => false
+    }
+}
+
+/// Uniqueness / deduplication policy for job insertion.
+@derive(Eq, Show)
+pub struct UniqueOptions {
+    /// Deduplication window in nanoseconds (0 = deduplicate across all time for matching states).
+    pub period_ns: i64,
+    /// Include serialized JSON args in the uniqueness key.
+    pub by_args: bool,
+    /// Include queue name in the uniqueness key.
+    pub by_queue: bool,
+    /// Only deduplicate against jobs currently in one of these states.
+    pub states: Vec<JobState>,
+}
+
+pub fn UniqueOptions.default_for(period_ns: i64) -> UniqueOptions {
+    UniqueOptions {
+        period_ns: period_ns
+        by_args: true
+        by_queue: true
+        states: [.Available, .Scheduled, .Running, .Retryable]
+    }
+}
+
+/// Options controlling how a job is enqueued.
+@derive(Eq, Show)
+pub struct InsertOptions {
+    pub queue: str,
+    /// Lower priority numbers are claimed first (default: 0).
+    pub priority: i64,
+    /// Maximum execution attempts before moving to `Discarded` (default: 25).
+    pub max_attempts: i64,
+    /// Optional earliest UTC timestamp (epoch ns) when the job may run.
+    pub scheduled_at_ns: Option<i64>,
+    /// Optional deduplication policy.
+    pub unique: Option<UniqueOptions>,
+    /// Optional free-form string tags stored as JSON array.
+    pub tags: Vec<str>,
+}
+
+pub fn InsertOptions.default() -> InsertOptions {
+    InsertOptions {
+        queue: "default"
+        priority: 0
+        max_attempts: 25
+        scheduled_at_ns: .None
+        unique: .None
+        tags: []
+    }
+}
+
+/// Persisted background job record.
+@derive(Eq, Show)
+pub struct Job {
+    pub id: i64,
+    pub kind: str,
+    pub queue: str,
+    pub args_json: str,
+    pub state: JobState,
+    pub priority: i64,
+    pub attempt: i64,
+    pub max_attempts: i64,
+    pub scheduled_at_ns: i64,
+    pub created_at_ns: i64,
+    pub attempted_at_ns: Option<i64>,
+    pub completed_at_ns: Option<i64>,
+    pub lease_until_ns: Option<i64>,
+    pub worker_id: Option<str>,
+    pub unique_key: Option<str>,
+    pub unique_until_ns: Option<i64>,
+    pub last_error: Option<str>,
+    pub tags_json: str,
+}
+
+pub fn Job.decode_args<T: std.Json>(j: Job) -> T fails { Error } {
+    std.json.decode<T>(j.args_json) catch { e => fail .Json(e) }
+}
+
+/// Result of inserting a job (indicates whether an existing unique job was returned).
+@derive(Eq, Show)
+pub struct InsertResult {
+    pub job: Job,
+    pub duplicate: bool,
+}
+
+/// Result returned by a job handler function.
+@derive(Eq, Show)
+pub enum Outcome {
+    /// Job succeeded and transitions to `Completed`.
+    Ok,
+    /// Re-schedule the job after `delay_ns` nanoseconds without burning an attempt.
+    Snooze(i64),
+    /// Job failed transiently; retry with backoff up to `max_attempts`, else `Discarded`.
+    Retry(str),
+    /// Job failed permanently; immediately move to `Discarded` (dead-letter).
+    Discard(str),
+    /// Job was cancelled; immediately move to `Cancelled`.
+    Cancel(str),
+}
+
+/// Internal SQL row projection matching `blood_jobs` columns.
+@derive(sql.Row)
+priv struct JobRow {
+    pub id: i64,
+    pub kind: str,
+    pub queue: str,
+    pub args_json: str,
+    pub state: str,
+    pub priority: i64,
+    pub attempt: i64,
+    pub max_attempts: i64,
+    pub scheduled_at_ns: i64,
+    pub created_at_ns: i64,
+    pub attempted_at_ns: Option<i64>,
+    pub completed_at_ns: Option<i64>,
+    pub lease_until_ns: Option<i64>,
+    pub worker_id: Option<str>,
+    pub unique_key: Option<str>,
+    pub unique_until_ns: Option<i64>,
+    pub last_error: Option<str>,
+    pub tags_json: str,
+}
+
+priv fn job_from_row(r: JobRow) -> Job fails { Error } {
+    let st = JobState.parse(r.state)?
+    Job {
+        id: r.id
+        kind: r.kind.clone()
+        queue: r.queue.clone()
+        args_json: r.args_json.clone()
+        state: st
+        priority: r.priority
+        attempt: r.attempt
+        max_attempts: r.max_attempts
+        scheduled_at_ns: r.scheduled_at_ns
+        created_at_ns: r.created_at_ns
+        attempted_at_ns: r.attempted_at_ns
+        completed_at_ns: r.completed_at_ns
+        lease_until_ns: r.lease_until_ns
+        worker_id: r.worker_id.clone()
+        unique_key: r.unique_key.clone()
+        unique_until_ns: r.unique_until_ns
+        last_error: r.last_error.clone()
+        tags_json: r.tags_json.clone()
+    }
+}
