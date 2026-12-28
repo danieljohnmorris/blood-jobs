@@ -147,3 +147,77 @@ pub fn migrate() -> u64 needs { sql.Db } fails { Error } {
     let ms = migrations_for(d)?
     sql.migrate(ms.view_of()) catch { e => fail .Sql(e) }
 }
+
+priv const SQLITE_UPGRADE_V0_1_TO_V0_2: str = """
+ALTER TABLE blood_jobs ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE blood_jobs ADD COLUMN snooze_count INTEGER NOT NULL DEFAULT 0;
+UPDATE blood_jobs SET claim_generation = attempt WHERE attempt > 0 AND claim_generation = 0;
+UPDATE blood_jobs SET worker_id = NULL, lease_until_ns = NULL WHERE state <> 'running';
+CREATE INDEX IF NOT EXISTS idx_blood_jobs_due
+    ON blood_jobs (queue, priority, scheduled_at_ns, id)
+    WHERE state IN ('available', 'scheduled', 'retryable');
+CREATE INDEX IF NOT EXISTS idx_blood_jobs_lease
+    ON blood_jobs (lease_until_ns, id)
+    WHERE state = 'running';
+CREATE INDEX IF NOT EXISTS idx_blood_jobs_unique
+    ON blood_jobs (unique_key, state, unique_until_ns, id)
+    WHERE unique_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_blood_jobs_completed
+    ON blood_jobs (completed_at_ns, id)
+    WHERE state IN ('completed', 'discarded', 'cancelled');
+CREATE TABLE IF NOT EXISTS blood_job_unique_keys (
+    unique_key TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS blood_job_periodic_ticks (
+    periodic_name TEXT NOT NULL,
+    fire_at_ns INTEGER NOT NULL,
+    job_id INTEGER,
+    PRIMARY KEY (periodic_name, fire_at_ns)
+);
+"""
+
+priv const POSTGRES_UPGRADE_V0_1_TO_V0_2: str = """
+ALTER TABLE blood_jobs ADD COLUMN IF NOT EXISTS claim_generation BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE blood_jobs ADD COLUMN IF NOT EXISTS snooze_count BIGINT NOT NULL DEFAULT 0;
+UPDATE blood_jobs SET claim_generation = attempt WHERE attempt > 0 AND claim_generation = 0;
+UPDATE blood_jobs SET worker_id = NULL, lease_until_ns = NULL WHERE state <> 'running';
+CREATE INDEX IF NOT EXISTS idx_blood_jobs_due
+    ON blood_jobs (queue, priority, scheduled_at_ns, id)
+    WHERE state IN ('available', 'scheduled', 'retryable');
+CREATE INDEX IF NOT EXISTS idx_blood_jobs_lease
+    ON blood_jobs (lease_until_ns, id)
+    WHERE state = 'running';
+CREATE INDEX IF NOT EXISTS idx_blood_jobs_unique
+    ON blood_jobs (unique_key, state, unique_until_ns, id)
+    WHERE unique_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_blood_jobs_completed
+    ON blood_jobs (completed_at_ns, id)
+    WHERE state IN ('completed', 'discarded', 'cancelled');
+CREATE TABLE IF NOT EXISTS blood_job_unique_keys (
+    unique_key TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS blood_job_periodic_ticks (
+    periodic_name TEXT NOT NULL,
+    fire_at_ns BIGINT NOT NULL,
+    job_id BIGINT,
+    PRIMARY KEY (periodic_name, fire_at_ns)
+);
+"""
+
+/// Upgrade an existing v0.1.0 `blood_jobs` database in place to the v0.2 schema.
+/// Records migration version `2026122802` via `pkg/sql/migrate`.
+pub fn upgrade_from_v0_1() -> u64 needs { sql.Db } fails { Error } {
+    let up = match sql.Db.dialect() {
+        .Sqlite => SQLITE_UPGRADE_V0_1_TO_V0_2
+        .Postgres => POSTGRES_UPGRADE_V0_1_TO_V0_2
+        other => fail .UnsupportedDialect(other)
+    }
+    let ms = [
+        sql.Migration {
+            version: 2026122802
+            name: "blood_jobs_upgrade_v0_1_to_v0_2"
+            up: up
+        }
+    ]
+    sql.migrate(ms) catch { e => fail .Sql(e) }
+}

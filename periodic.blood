@@ -1,5 +1,8 @@
 namespace jobs
 
+/// Maximum historical ticks scanned per periodic job per call to prevent unbounded catch-up loops.
+priv const MAX_PERIODIC_SCAN_PER_JOB: u64 = 10_000
+
 /// Recurring cron-scheduled job definition backed by `pkg/schedule.CronSchedule`.
 @derive(Eq, Show)
 pub struct PeriodicJob {
@@ -17,6 +20,18 @@ pub enum PeriodicTickResult {
     Enqueued(Job),
     /// Another scheduler already reserved `(periodic_name, fire_at_ns)` (even if the job was later pruned).
     AlreadyFired { periodic_name: str, fire_at_ns: i64 },
+}
+
+/// Result of running `enqueue_due_periodic`, including a resumable cursor.
+@derive(Eq, Show)
+pub struct PeriodicRunResult {
+    pub ticks: Vec<PeriodicTickResult>,
+    pub enqueued: u64,
+    pub already_fired: u64,
+    /// Resumable watermark: pass this as `last_tick_ns` on the next call.
+    pub next_cursor_ns: i64,
+    /// True if `max_new_enqueues` or the per-job scan cap stopped before reaching `now_ns`.
+    pub capped: bool,
 }
 
 pub fn PeriodicJob.new<T: std.Json>(
@@ -41,39 +56,72 @@ pub fn PeriodicJob.new<T: std.Json>(
     }
 }
 
-/// Enqueue up to `max_ticks` periodic job firings in `(last_tick_ns, now_ns]`.
-/// Uses `blood_job_periodic_ticks` (`PRIMARY KEY (periodic_name, fire_at_ns)`) with
-/// `INSERT ... ON CONFLICT DO NOTHING RETURNING` so concurrent schedulers never double-enqueue,
-/// and pruning completed jobs never allows historical ticks to replay.
+/// Enqueue up to `max_new_enqueues` newly-reserved periodic job firings in `(last_tick_ns, now_ns]`.
+///
+/// - Already-fired ticks (`.AlreadyFired`) do NOT consume `max_new_enqueues`, preventing
+///   catch-up starvation when replaying an overlapping window.
+/// - Returns `PeriodicRunResult.next_cursor_ns` so callers can advance their cursor safely.
 pub fn enqueue_due_periodic(
     periodic_jobs: [PeriodicJob],
     last_tick_ns: i64,
     now_ns: i64,
-    max_ticks: u64,
-) -> Vec<PeriodicTickResult> needs { sql.Db } fails { Error } {
-    let out: Vec<PeriodicTickResult> = []
-    if now_ns <= last_tick_ns || max_ticks == 0 {
-        return out
+    max_new_enqueues: u64,
+) -> PeriodicRunResult needs { sql.Db } fails { Error } {
+    let ticks: Vec<PeriodicTickResult> = []
+    if now_ns <= last_tick_ns || max_new_enqueues == 0 {
+        return PeriodicRunResult {
+            ticks: ticks
+            enqueued: 0
+            already_fired: 0
+            next_cursor_ns: last_tick_ns
+            capped: false
+        }
     }
-    let emitted: u64 = 0
+    let enqueued: u64 = 0
+    let already_fired: u64 = 0
+    let capped = false
+    let min_incomplete_cursor = now_ns
+
     for pj in periodic_jobs {
         let cursor = last_tick_ns
-        while cursor < now_ns && emitted < max_ticks {
+        let scanned: u64 = 0
+        let job_finished = true
+        while cursor < now_ns {
+            if enqueued >= max_new_enqueues || scanned >= MAX_PERIODIC_SCAN_PER_JOB {
+                capped = true
+                job_finished = false
+                break
+            }
             match pj.cron.next_after_utc(cursor) {
                 .None => break
                 .Some(fire_at) => {
                     if fire_at <= cursor || fire_at > now_ns {
                         break
                     }
+                    scanned += 1
                     let res = reserve_and_insert_tick(pj, fire_at, now_ns)?
-                    out.push(move res)
-                    emitted += 1
+                    match res {
+                        .Enqueued(_) => enqueued += 1
+                        .AlreadyFired { .. } => already_fired += 1
+                    }
+                    ticks.push(move res)
                     cursor = fire_at
                 }
             }
         }
+        if !job_finished && cursor < min_incomplete_cursor {
+            min_incomplete_cursor = cursor
+        }
     }
-    out
+
+    let next_cursor = if capped { min_incomplete_cursor } else { now_ns }
+    PeriodicRunResult {
+        ticks: ticks
+        enqueued: enqueued
+        already_fired: already_fired
+        next_cursor_ns: next_cursor
+        capped: capped
+    }
 }
 
 priv fn reserve_and_insert_tick(

@@ -1,11 +1,15 @@
 namespace jobs
 
+/// Maximum allowed backoff delay: 365 days in nanoseconds.
+/// Keeps `now_ns + delay` safely below `i64.MAX` for centuries.
+pub const MAX_BACKOFF_NS: u64 = 31_536_000_000_000_000
+
 /// Retry backoff policy for failed jobs.
 @derive(Copy, Eq, Show)
 pub enum BackoffPolicy {
-    /// Constant delay in nanoseconds between retries.
+    /// Constant delay in nanoseconds between retries (0..=MAX_BACKOFF_NS).
     Fixed(u64),
-    /// Exponential backoff starting at `base_ns`, capped at `max_ns`, with deterministic full jitter.
+    /// Exponential backoff starting at `base_ns`, capped at `max_ns` (<= MAX_BACKOFF_NS), with full jitter.
     Exponential {
         base_ns: u64,
         max_ns: u64,
@@ -21,11 +25,13 @@ pub fn BackoffPolicy.default() -> BackoffPolicy {
     }
 }
 
-/// Validate a `BackoffPolicy` up front so invalid bounds never silently normalize or overflow.
+/// Validate a `BackoffPolicy` up front so invalid or overflow-prone bounds fail fast.
 pub fn BackoffPolicy.validate(policy: BackoffPolicy) fails { Error } {
     match policy {
         .Fixed(d) => {
-            let _ = checked_u64_to_i64_ns(d)?
+            if d > MAX_BACKOFF_NS {
+                fail .InvalidDuration("fixed backoff delay exceeds MAX_BACKOFF_NS (365 days)")
+            }
         }
         .Exponential { base_ns, max_ns, .. } => {
             if base_ns == 0 {
@@ -34,26 +40,26 @@ pub fn BackoffPolicy.validate(policy: BackoffPolicy) fails { Error } {
             if max_ns < base_ns {
                 fail .InvalidConfig("exponential backoff max_ns must be >= base_ns")
             }
-            let _ = checked_u64_to_i64_ns(max_ns)?
+            if max_ns > MAX_BACKOFF_NS {
+                fail .InvalidDuration("exponential backoff max_ns exceeds MAX_BACKOFF_NS (365 days)")
+            }
         }
     }
 }
 
 /// Compute the retry delay in nanoseconds for a job's `attempt` (1-indexed) in O(1) time.
-/// Uses `schedule.sat_shl_u64` + `schedule.sample_inclusive` so large attempts never allocate
-/// or scale linearly.
 pub fn compute_retry_delay_ns(policy: BackoffPolicy, attempt: i64, job_id: i64) -> i64 fails { Error } {
     policy.validate()?
     let step_idx: u64 = if attempt <= 1 { 0 } else { (attempt - 1).to_u64() }
     match policy {
-        .Fixed(d) => checked_u64_to_i64_ns(d)?
+        .Fixed(d) => d.to_i64()
         .Exponential { base_ns, max_ns, jitter_seed } => {
             let shift: u64 = if step_idx > 63 { 63 } else { step_idx }
             let raw = schedule.sat_shl_u64(base_ns, shift)
             let ceiling = if raw > max_ns { max_ns } else { raw }
             let word = std.hash.mix64(jitter_seed ^ job_id.to_u64() ^ std.hash.mix64(step_idx))
             let sampled = schedule.sample_inclusive(0, ceiling, word)
-            checked_u64_to_i64_ns(sampled)?
+            sampled.to_i64()
         }
     }
 }
