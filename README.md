@@ -47,7 +47,7 @@ sql.tx { tx =>
 ## Install
 
 ```sh
-blood pkg add github:danieljohnmorris/blood-jobs@v0.2.0 --name jobs --caps Clock
+blood pkg add github:danieljohnmorris/blood-jobs@v0.3.0 --name jobs --caps Clock
 ```
 
 Or in `package.blood`:
@@ -58,7 +58,7 @@ deps: [
         name: "jobs"
         source: .Git {
             url: "https://github.com/danieljohnmorris/blood-jobs.git"
-            tag: "v0.2.0"
+            tag: "v0.3.0"
         }
         caps: [.Clock]
     }

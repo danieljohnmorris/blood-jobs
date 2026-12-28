@@ -361,6 +361,21 @@ test "C4 + H12 + H6 + M3 adversarial: periodic ledger survives pruning, preserve
         assert r4.enqueued == 0
         assert r4.already_fired == 5
         assert count_by_state(.Available)? == 0
+
+        // Multi-schedule round-robin fairness: 2 overdue schedules with max_new_enqueues = 2
+        // must enqueue 1 tick from EACH schedule (not 2 from schedule A and 0 from schedule B).
+        let pj_a = PeriodicJob.new("sched-a", "*/5 * * * *", "job_a", CounterPayload { n: 1 }, InsertOptions.default())?
+        let pj_b = PeriodicJob.new("sched-b", "*/5 * * * *", "job_b", CounterPayload { n: 2 }, InsertOptions.default())?
+        let fair = enqueue_due_periodic([pj_a, pj_b], base_ns, base_ns + 26 * MIN_NS, 2)?
+        assert fair.enqueued == 2
+        assert fair.capped
+        assert fair.ticks.len() == 2
+        if fair.ticks[0] is .Enqueued(ja) {
+            assert ja.kind == "job_a"
+        }
+        if fair.ticks[1] is .Enqueued(jb) {
+            assert jb.kind == "job_b"
+        }
     }
 }
 

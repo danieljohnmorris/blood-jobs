@@ -41,7 +41,8 @@ pub fn PeriodicJob.new<T: std.Json>(
     args: T,
     options: InsertOptions,
 ) -> PeriodicJob fails { Error } {
-    validate_text("periodic name", name, 128, false)?
+    // Cap at 80 bytes so "periodic:<name>:<fire_at_ns>" always stays within the 128-byte tag limit.
+    validate_text("periodic name", name, 80, false)?
     validate_insert_options(kind, options)?
     if options.unique is .Some(_) {
         fail .InvalidConfig("PeriodicJob manages tick deduplication via blood_job_periodic_ticks; do not set options.unique")
@@ -56,10 +57,10 @@ pub fn PeriodicJob.new<T: std.Json>(
     }
 }
 
-/// Enqueue up to `max_new_enqueues` newly-reserved periodic job firings in `(last_tick_ns, now_ns]`.
+/// Enqueue up to `max_new_enqueues` newly-reserved periodic job firings in `(last_tick_ns, now_ns]`
+/// using fair round-robin scheduling across `periodic_jobs` so no single schedule can starve others.
 ///
-/// - Already-fired ticks (`.AlreadyFired`) do NOT consume `max_new_enqueues`, preventing
-///   catch-up starvation when replaying an overlapping window.
+/// - Already-fired ticks (`.AlreadyFired`) do NOT consume `max_new_enqueues`.
 /// - Returns `PeriodicRunResult.next_cursor_ns` so callers can advance their cursor safely.
 pub fn enqueue_due_periodic(
     periodic_jobs: [PeriodicJob],
@@ -68,7 +69,7 @@ pub fn enqueue_due_periodic(
     max_new_enqueues: u64,
 ) -> PeriodicRunResult needs { sql.Db } fails { Error } {
     let ticks: Vec<PeriodicTickResult> = []
-    if now_ns <= last_tick_ns || max_new_enqueues == 0 {
+    if now_ns <= last_tick_ns || max_new_enqueues == 0 || periodic_jobs.is_empty() {
         return PeriodicRunResult {
             ticks: ticks
             enqueued: 0
@@ -77,40 +78,73 @@ pub fn enqueue_due_periodic(
             capped: false
         }
     }
+    let n_jobs = periodic_jobs.len()
+    let cursors = Vec.filled<i64>(n_jobs, last_tick_ns)
+    let scans = Vec.filled<u64>(n_jobs, 0)
+    let finished = Vec.filled<bool>(n_jobs, false)
+
     let enqueued: u64 = 0
     let already_fired: u64 = 0
     let capped = false
-    let min_incomplete_cursor = now_ns
 
-    for pj in periodic_jobs {
-        let cursor = last_tick_ns
-        let scanned: u64 = 0
-        let job_finished = true
-        while cursor < now_ns {
-            if enqueued >= max_new_enqueues || scanned >= MAX_PERIODIC_SCAN_PER_JOB {
+    // Round-robin across all periodic schedules: each job advances by at most 1 newly-enqueued
+    // tick per round so multiple overdue schedules make fair progress under tight budgets.
+    let active = true
+    while active {
+        active = false
+        for idx in 0..n_jobs {
+            if finished[idx] {
+                continue
+            }
+            if enqueued >= max_new_enqueues {
                 capped = true
-                job_finished = false
+                active = false
                 break
             }
-            match pj.cron.next_after_utc(cursor) {
-                .None => break
-                .Some(fire_at) => {
-                    if fire_at <= cursor || fire_at > now_ns {
+            let got_new = false
+            while !got_new {
+                if scans[idx] >= MAX_PERIODIC_SCAN_PER_JOB {
+                    capped = true
+                    finished[idx] = true
+                    break
+                }
+                match periodic_jobs[idx].cron.next_after_utc(cursors[idx]) {
+                    .None => {
+                        finished[idx] = true
                         break
                     }
-                    scanned += 1
-                    let res = reserve_and_insert_tick(pj, fire_at, now_ns)?
-                    match res {
-                        .Enqueued(_) => enqueued += 1
-                        .AlreadyFired { .. } => already_fired += 1
+                    .Some(fire_at) => {
+                        if fire_at <= cursors[idx] || fire_at > now_ns {
+                            finished[idx] = true
+                            break
+                        }
+                        scans[idx] = scans[idx] + 1
+                        cursors[idx] = fire_at
+                        let res = reserve_and_insert_tick(periodic_jobs[idx], fire_at, now_ns)?
+                        match res {
+                            .Enqueued(_) => {
+                                enqueued += 1
+                                got_new = true
+                                active = true
+                            }
+                            .AlreadyFired { .. } => {
+                                already_fired += 1
+                            }
+                        }
+                        ticks.push(move res)
                     }
-                    ticks.push(move res)
-                    cursor = fire_at
                 }
             }
         }
-        if !job_finished && cursor < min_incomplete_cursor {
-            min_incomplete_cursor = cursor
+    }
+
+    let min_incomplete_cursor = now_ns
+    for idx in 0..n_jobs {
+        if !finished[idx] || scans[idx] >= MAX_PERIODIC_SCAN_PER_JOB {
+            capped = true
+            if cursors[idx] < min_incomplete_cursor {
+                min_incomplete_cursor = cursors[idx]
+            }
         }
     }
 

@@ -236,7 +236,23 @@ pub fn fail_or_retry(
         """.exec() catch { e => fail .Sql(e) }
         if n > 0 { .Applied(.Retryable) } else { .LostLease }
     } else {
-        discard(lease, clean_err, now_ns)?
+        // Atomically recheck attempt exhaustion in SQL before discarding.
+        let n = sql"""
+            UPDATE blood_jobs
+            SET state = 'discarded',
+                completed_at_ns = $now_ns,
+                lease_until_ns = NULL,
+                worker_id = NULL,
+                last_error = $clean_err
+            WHERE id = ${lease.job_id}
+              AND state = 'running'
+              AND claim_generation = ${lease.claim_generation}
+              AND worker_id = ${lease.worker_id}
+              AND lease_until_ns IS NOT NULL
+              AND lease_until_ns > $now_ns
+              AND attempt >= max_attempts
+        """.exec() catch { e => fail .Sql(e) }
+        if n > 0 { .Applied(.Discarded) } else { .LostLease }
     }
 }
 
@@ -315,12 +331,20 @@ pub fn heartbeat(
     }
 }
 
+/// Result of a bounded rescue sweep, reporting both rescued rows and per-candidate errors.
+@derive(Copy, Eq, Show)
+pub struct RescueStats {
+    pub rescued: u64,
+    pub errors: u64,
+}
+
 priv fn rescue_candidates(
     candidates: [RescueCandidateRow],
     now_ns: i64,
     policy: BackoffPolicy,
-) -> u64 needs { sql.Db } {
+) -> RescueStats needs { sql.Db } {
     let rescued: u64 = 0
+    let errors: u64 = 0
     for c in candidates {
         let jid = c.id
         let gen = c.claim_generation
@@ -356,33 +380,34 @@ priv fn rescue_candidates(
                       AND claim_generation = $gen
                       AND lease_until_ns IS NOT NULL
                       AND lease_until_ns <= $now_ns
+                      AND attempt >= max_attempts
                 """.exec() catch { e => fail Error.Sql(e) }
                 n
             }
         }
-        if one_res is .Ok(n) && n > 0 {
-            rescued += 1
+        match one_res {
+            .Ok(n) => if n > 0 { rescued += 1 }
+            .Err(_) => errors += 1
         }
     }
-    rescued
+    RescueStats { rescued: rescued, errors: errors }
 }
 
 /// Bounded, queue-scoped fenced rescue of stuck `.Running` jobs in `queue` whose
-/// `lease_until_ns <= now_ns`. Isolates per-candidate errors so one bad row cannot block
-/// rescuing remaining jobs.
+/// `lease_until_ns <= now_ns`. Surfaces both rescued count and per-candidate error count.
 pub fn rescue_stuck_in_queue(
     queue: str,
     now_ns: i64,
     limit: i64,
     policy: BackoffPolicy,
-) -> u64 needs { sql.Db } fails { Error } {
+) -> RescueStats needs { sql.Db } fails { Error } {
     validate_text("queue", queue, 128, false)?
     policy.validate()?
     if limit < 0 || limit > 10_000 {
         fail .InvalidConfig("rescue_stuck_in_queue limit must be in 0..=10000")
     }
     if limit == 0 {
-        return 0
+        return RescueStats { rescued: 0, errors: 0 }
     }
     let candidates = sql"""
         SELECT id, claim_generation, attempt, max_attempts
@@ -398,8 +423,7 @@ pub fn rescue_stuck_in_queue(
 }
 
 /// Bounded, global fenced rescue of stuck `.Running` jobs across all queues whose
-/// `lease_until_ns <= now_ns`. Re-checks `claim_generation` AND `lease_until_ns <= now_ns`
-/// inside every UPDATE so a concurrent heartbeat renewal or concurrent rescuer can never be clobbered.
+/// `lease_until_ns <= now_ns`.
 pub fn rescue_stuck(
     now_ns: i64,
     limit: i64,
@@ -421,5 +445,5 @@ pub fn rescue_stuck(
         ORDER BY lease_until_ns ASC, id ASC
         LIMIT $limit
     """.query_as<RescueCandidateRow>() catch { e => fail .Sql(e) }
-    rescue_candidates(candidates.view_of(), now_ns, policy)
+    rescue_candidates(candidates.view_of(), now_ns, policy).rescued
 }

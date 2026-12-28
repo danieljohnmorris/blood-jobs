@@ -296,13 +296,18 @@ pub fn run_queue_until_cancelled<H: ?Discard + std.Shareable + Handler>(
 
             let maint_now = now_utc_ns()
 
-            // 2. Heartbeat all live in-flight leases every lease_ns / 3.
-            // If renewal returns .None (ownership lost), immediately signal that job's exec_cancel.
+            // 2. Heartbeat all live in-flight leases every lease_ns / 3, sampling a fresh
+            // timestamp per renewal so an expired lease can never be resurrected by a stale sweep time.
             if !in_flight.is_empty() && maint_now - last_hb_ns >= hb_interval_ns {
                 last_hb_ns = maint_now
                 for i in 0..in_flight.len() {
+                    let hb_now = now_utc_ns()
+                    if hb_now >= in_flight[i].lease.lease_until_ns {
+                        in_flight[i].exec_cancel.cancel()
+                        continue
+                    }
                     let hb_res = try {
-                        heartbeat(in_flight[i].lease, lease_ns, maint_now)?
+                        heartbeat(in_flight[i].lease, lease_ns, hb_now)?
                     }
                     match hb_res {
                         .Ok(.Some(updated)) => {
@@ -314,6 +319,9 @@ pub fn run_queue_until_cancelled<H: ?Discard + std.Shareable + Handler>(
                         }
                         .Err(_) => {
                             stats.heartbeat_errors += 1
+                            if now_utc_ns() >= in_flight[i].lease.lease_until_ns {
+                                in_flight[i].exec_cancel.cancel()
+                            }
                         }
                     }
                 }
@@ -321,15 +329,20 @@ pub fn run_queue_until_cancelled<H: ?Discard + std.Shareable + Handler>(
 
             // 3. Periodic bounded queue-scoped crash rescue.
             if rescue_interval_ns > 0 && maint_now - last_rescue_ns >= rescue_interval_ns {
-                last_rescue_ns = maint_now
-                let r_res = try { rescue_stuck_in_queue(qcfg.name, maint_now, 100, backoff)? }
+                let rescue_now = now_utc_ns()
+                last_rescue_ns = rescue_now
+                let r_res = try { rescue_stuck_in_queue(qcfg.name, rescue_now, 100, backoff)? }
                 match r_res {
-                    .Ok(n) => stats.rescued += n
+                    .Ok(rs) => {
+                        stats.rescued += rs.rescued
+                        stats.rescue_errors += rs.errors
+                    }
                     .Err(_) => stats.rescue_errors += 1
                 }
             }
 
-            // 4. Sample fresh timestamp right before claiming free concurrency slots.
+            // 4. Sample fresh timestamp right before claiming free concurrency slots, and verify
+            // lease freshness after claim_batch returns so already-expired claims are never dispatched.
             if !cancel.is_cancelled() && in_flight.len() < qcfg.concurrency {
                 let free_slots = qcfg.concurrency - in_flight.len()
                 let want_u64 = if free_slots < qcfg.batch_size.to_u64() { free_slots } else { qcfg.batch_size.to_u64() }
@@ -339,10 +352,15 @@ pub fn run_queue_until_cancelled<H: ?Discard + std.Shareable + Handler>(
                 }
                 match claim_res {
                     .Ok(batch) => {
+                        let dispatch_now = now_utc_ns()
                         for job in batch {
                             progressed = true
                             stats.claimed += 1
                             let .Some(lease) = job.lease() else { continue }
+                            if dispatch_now >= lease.lease_until_ns {
+                                stats.lost_leases += 1
+                                continue
+                            }
                             let exec_src = std.tasks.CancelSource.new()
                             let exec_worker = exec_src.share()
                             in_flight.push_linear(InFlightEntry {
