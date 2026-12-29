@@ -5,7 +5,20 @@ pub fn now_utc_ns() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns
 }
 
-/// Compute a deterministic uniqueness key from `(kind, queue, args_json)` using XXH64.
+priv fn hex_lower_digit(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+priv fn hex_encode_lower(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2)
+    for b in data {
+        out.push_byte(hex_lower_digit(b >> 4))
+        out.push_byte(hex_lower_digit(b & 15))
+    }
+    out.to_str() ?? ""
+}
+
+/// Compute a deterministic, collision-resistant uniqueness key from `(kind, queue, args_json)` using SHA-256.
 pub fn compute_unique_key(kind: str, queue: str, args_json: str, opts: UniqueOptions) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str(kind)
@@ -17,9 +30,9 @@ pub fn compute_unique_key(kind: str, queue: str, args_json: str, opts: UniqueOpt
     if opts.by_args {
         b.push_str(args_json)
     }
-    let h1 = std.hash.xxh64(b.view_of(), 0x243f_6a88_85a3_08d3)
-    let h2 = std.hash.xxh64(b.view_of(), 0x1319_8a2e_0370_7344)
-    "${kind}:${h1}:${h2}"
+    let digest = std.crypto.sha256(b.view_of())
+    let hex = hex_encode_lower(digest)
+    "${kind}:${hex}"
 }
 
 priv fn validate_insert_options(kind: str, opts: InsertOptions) fails { Error } {
@@ -83,19 +96,14 @@ pub fn insert_raw_in(
         .None => .None
         .Some(u) => {
             let key = compute_unique_key(kind, opts.queue, args_json, u)
-            // Serialize concurrent transactions targeting the same uniqueness key.
-            // Using an actual row UPDATE (rather than SELECT ... FOR UPDATE) acquires the row lock
-            // under READ COMMITTED AND forces a write-write serialization conflict under PostgreSQL
-            // REPEATABLE READ / SERIALIZABLE, while also acquiring write ownership on SQLite.
-            tx.exec(sql"""
+            // Serialize concurrent transactions targeting the same uniqueness key with a single atomic upsert.
+            // ON CONFLICT DO UPDATE acquires the row lock under READ COMMITTED AND forces a write-write
+            // serialization conflict on first-time keys under PostgreSQL REPEATABLE READ / SERIALIZABLE,
+            // while also acquiring write ownership on SQLite.
+            let _ = tx.exec(sql"""
                 INSERT INTO blood_job_unique_keys (unique_key)
                 VALUES ($key)
-                ON CONFLICT (unique_key) DO NOTHING
-            """) catch { e => fail .Sql(e) }
-            let _ = tx.exec(sql"""
-                UPDATE blood_job_unique_keys
-                SET unique_key = unique_key
-                WHERE unique_key = $key
+                ON CONFLICT (unique_key) DO UPDATE SET unique_key = EXCLUDED.unique_key
             """) catch { e => fail .Sql(e) }
 
             let m_avail = has_state(u.states.view_of(), .Available)

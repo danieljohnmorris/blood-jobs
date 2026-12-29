@@ -113,12 +113,22 @@ priv struct CompletedWork {
 priv linear struct InFlightEntry {
     pub lease: Lease,
     pub exec_cancel: std.tasks.CancelSource,
+    pub next_hb_at_ns: i64,
 }
 
 priv fn InFlightEntry.close(move e: InFlightEntry) {
-    let InFlightEntry { lease, exec_cancel } = e
+    let InFlightEntry { lease, exec_cancel, next_hb_at_ns: _ } = e
     let _ = lease
     exec_cancel.close()
+}
+
+priv fn next_heartbeat_time(lease_until_ns: i64, lease_ns: i64, hb_interval_ns: i64) -> i64 {
+    let lead = lease_ns - hb_interval_ns
+    if lease_until_ns > std.i64.MIN + lead {
+        lease_until_ns - lead
+    } else {
+        lease_until_ns
+    }
 }
 
 priv fn apply_outcome(
@@ -170,6 +180,7 @@ pub fn process_one_at(
 }
 
 /// Deterministic drain helper: synchronously drain up to `max_jobs` due jobs from `queue` at `now_ns`.
+/// Claims one job at a time so an acknowledgment error can never strand undispatched claims.
 pub fn drain_queue_at(
     queue: str,
     worker_id: str,
@@ -182,18 +193,15 @@ pub fn drain_queue_at(
     backoff.validate()?
     let stats = RunStats.zero()
     while stats.claimed < max_jobs {
-        let remaining = max_jobs - stats.claimed
-        let batch_n: i64 = if remaining > 16 { 16 } else { remaining.to_i64() }
-        let batch = claim_batch(queue, worker_id, batch_n, lease_ns, now_ns)?
+        let batch = claim_batch(queue, worker_id, 1, lease_ns, now_ns)?
         if batch.is_empty() {
             break
         }
-        for job in batch {
-            stats.claimed += 1
-            let .Some(lease) = job.lease() else { fail .InvalidState("claimed job missing lease") }
-            let outcome = dispatch(job)
-            let _ = apply_outcome(lease, outcome, backoff, now_ns, mut stats)?
-        }
+        let job = batch[0].clone()
+        stats.claimed += 1
+        let .Some(lease) = job.lease() else { fail .InvalidState("claimed job missing lease") }
+        let outcome = dispatch(job)
+        let _ = apply_outcome(lease, outcome, backoff, now_ns, mut stats)?
     }
     stats
 }
@@ -246,8 +254,7 @@ pub fn run_queue_until_cancelled<H: ?Discard + std.Shareable + Handler>(
     let done_ch = std.sync.Channel.new<CompletedWork>(qcfg.concurrency * 2)
     let done_sink = done_ch.sink()
     let in_flight = Vec.new_linear<InFlightEntry>()
-    let last_hb_ns = now_utc_ns()
-    let last_rescue_ns = last_hb_ns
+    let last_rescue_ns = now_utc_ns()
 
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -296,42 +303,63 @@ pub fn run_queue_until_cancelled<H: ?Discard + std.Shareable + Handler>(
 
             let maint_now = now_utc_ns()
 
-            // 2. Heartbeat all live in-flight leases every lease_ns / 3, sampling a fresh
-            // timestamp per renewal so an expired lease can never be resurrected by a stale sweep time.
-            if !in_flight.is_empty() && maint_now - last_hb_ns >= hb_interval_ns {
-                last_hb_ns = maint_now
-                for i in 0..in_flight.len() {
+            // 2. Heartbeat each in-flight lease on its own per-entry schedule (lease_until - 2/3 lease).
+            // Never spuriously cancel on same-tick or backward-clock jitter when the lease is still unexpired,
+            // and use heartbeat_live so expired leases cannot be resurrected after DB lock contention.
+            let earliest_hb_at: Option<i64> = .None
+            for i in 0..in_flight.len() {
+                if maint_now >= in_flight[i].next_hb_at_ns {
                     let hb_now = now_utc_ns()
                     if hb_now >= in_flight[i].lease.lease_until_ns {
                         in_flight[i].exec_cancel.cancel()
                         continue
                     }
-                    let hb_res = try {
-                        heartbeat(in_flight[i].lease, lease_ns, hb_now)?
+                    let cand_res = try { checked_add_ns(hb_now, lease_ns)? }
+                    let candidate_deadline = match cand_res {
+                        .Ok(d) => d
+                        .Err(_) => in_flight[i].lease.lease_until_ns
                     }
-                    match hb_res {
-                        .Ok(.Some(updated)) => {
-                            in_flight[i].lease = updated
-                            stats.heartbeats += 1
+                    if candidate_deadline > in_flight[i].lease.lease_until_ns {
+                        let hb_res = try {
+                            heartbeat_live(in_flight[i].lease, lease_ns)?
                         }
-                        .Ok(.None) => {
-                            in_flight[i].exec_cancel.cancel()
-                        }
-                        .Err(_) => {
-                            stats.heartbeat_errors += 1
-                            if now_utc_ns() >= in_flight[i].lease.lease_until_ns {
+                        match hb_res {
+                            .Ok(.Some(updated)) => {
+                                in_flight[i].next_hb_at_ns = next_heartbeat_time(updated.lease_until_ns, lease_ns, hb_interval_ns)
+                                in_flight[i].lease = updated
+                                stats.heartbeats += 1
+                            }
+                            .Ok(.None) => {
                                 in_flight[i].exec_cancel.cancel()
+                            }
+                            .Err(_) => {
+                                stats.heartbeat_errors += 1
+                                if now_utc_ns() >= in_flight[i].lease.lease_until_ns {
+                                    in_flight[i].exec_cancel.cancel()
+                                }
                             }
                         }
                     }
                 }
+                let entry_hb = in_flight[i].next_hb_at_ns
+                earliest_hb_at = match earliest_hb_at {
+                    .None => .Some(entry_hb)
+                    .Some(prev) => .Some(if entry_hb < prev { entry_hb } else { prev })
+                }
             }
 
             // 3. Periodic bounded queue-scoped crash rescue.
-            if rescue_interval_ns > 0 && maint_now - last_rescue_ns >= rescue_interval_ns {
+            // Keep rescue batches small when jobs are in flight and skip when a heartbeat is imminent
+            // so synchronous rescue sweeps never starve active lease renewals.
+            let hb_imminent = match earliest_hb_at {
+                .Some(t) => t <= maint_now + (hb_interval_ns / 2)
+                .None => false
+            }
+            if rescue_interval_ns > 0 && !hb_imminent && maint_now - last_rescue_ns >= rescue_interval_ns {
                 let rescue_now = now_utc_ns()
                 last_rescue_ns = rescue_now
-                let r_res = try { rescue_stuck_in_queue(qcfg.name, rescue_now, 100, backoff)? }
+                let rescue_limit: i64 = if in_flight.is_empty() { 100 } else { 10 }
+                let r_res = try { rescue_stuck_in_queue(qcfg.name, rescue_now, rescue_limit, backoff)? }
                 match r_res {
                     .Ok(rs) => {
                         stats.rescued += rs.rescued
@@ -342,7 +370,8 @@ pub fn run_queue_until_cancelled<H: ?Discard + std.Shareable + Handler>(
             }
 
             // 4. Sample fresh timestamp right before claiming free concurrency slots, and verify
-            // lease freshness after claim_batch returns so already-expired claims are never dispatched.
+            // lease freshness after claim_batch returns. Release unstarted expired claims or
+            // failed dispatches so attempts are refunded instead of discarded unexecuted.
             if !cancel.is_cancelled() && in_flight.len() < qcfg.concurrency {
                 let free_slots = qcfg.concurrency - in_flight.len()
                 let want_u64 = if free_slots < qcfg.batch_size.to_u64() { free_slots } else { qcfg.batch_size.to_u64() }
@@ -358,24 +387,38 @@ pub fn run_queue_until_cancelled<H: ?Discard + std.Shareable + Handler>(
                             stats.claimed += 1
                             let .Some(lease) = job.lease() else { continue }
                             if dispatch_now >= lease.lease_until_ns {
+                                let rel_res = try { release_unstarted(lease)? }
+                                if rel_res.is_err() {
+                                    stats.ack_errors += 1
+                                }
                                 stats.lost_leases += 1
                                 continue
                             }
                             let exec_src = std.tasks.CancelSource.new()
                             let exec_worker = exec_src.share()
-                            in_flight.push_linear(InFlightEntry {
-                                lease: lease.clone()
-                                exec_cancel: move exec_src
-                            })
+                            let entry_lease = lease.clone()
+                            let next_hb = next_heartbeat_time(entry_lease.lease_until_ns, lease_ns, hb_interval_ns)
                             match work_sink.send(WorkItem {
                                 lease: lease
                                 job: job.clone()
                                 exec_cancel: move exec_worker
                             }) {
-                                .Ok(()) => {}
+                                .Ok(()) => {
+                                    in_flight.push_linear(InFlightEntry {
+                                        lease: entry_lease
+                                        exec_cancel: move exec_src
+                                        next_hb_at_ns: next_hb
+                                    })
+                                }
                                 .Err(.Closed { item }) | .Err(.Full { item }) => {
-                                    let WorkItem { lease: _, job: _, exec_cancel: dropped_c } = item
+                                    let WorkItem { lease: dropped_lease, job: _, exec_cancel: dropped_c } = item
                                     dropped_c.close()
+                                    exec_src.close()
+                                    let rel_res = try { release_unstarted(dropped_lease)? }
+                                    if rel_res.is_err() {
+                                        stats.ack_errors += 1
+                                    }
+                                    stats.lost_leases += 1
                                 }
                             }
                         }
@@ -388,11 +431,23 @@ pub fn run_queue_until_cancelled<H: ?Discard + std.Shareable + Handler>(
 
             if !progressed {
                 if in_flight.is_empty() {
-                    cancel.wait_timeout(poll_ns)
+                    let wait_ns = if rescue_interval_ns > 0 {
+                        let now_idle = now_utc_ns()
+                        let next_rescue = last_rescue_ns + rescue_interval_ns
+                        let rem_rescue: u64 = if next_rescue > now_idle {
+                            (next_rescue - now_idle).to_u64()
+                        } else {
+                            1_000_000
+                        }
+                        if poll_ns < rem_rescue { poll_ns } else { rem_rescue }
+                    } else {
+                        poll_ns
+                    }
+                    cancel.wait_timeout(wait_ns)
                 } else {
-                    // Deadline-aware wait: wake in time for next heartbeat or poll tick.
+                    // Deadline-aware wait: wake in time for earliest per-entry heartbeat or poll tick.
                     let now_wait = now_utc_ns()
-                    let next_hb_at = last_hb_ns + hb_interval_ns
+                    let next_hb_at = earliest_hb_at ?? (now_wait + hb_interval_ns)
                     let rem_hb_ns: u64 = if next_hb_at > now_wait {
                         (next_hb_at - now_wait).to_u64()
                     } else {

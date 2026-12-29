@@ -635,3 +635,182 @@ test "H3 + H5 adversarial: automatic heartbeat keeps slow handler alive past lea
         assert count_in_queue("other", .Running)? == 1
     }
 }
+
+priv struct IdleCheckHandler {
+    pub cancel: std.tasks.CancelSource,
+}
+
+impl Handler for IdleCheckHandler {
+    fn handle(h: IdleCheckHandler, ctx: JobContext, job: Job) -> Outcome {
+        let _ = ctx
+        let _ = job
+        // Sleep 85ms on a 60ms lease after the worker was idle > 20ms before claiming.
+        let wf = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move wf)
+        let _ = wf.wait_timeout(85_000_000)
+        h.cancel.cancel()
+        .Ok
+    }
+}
+
+test "Security: SHA-256 unique_key, live DB-clock lease fencing, release_unstarted refund, drain error safety, and no spurious cancel after idle" {
+    // 1. compute_unique_key uses SHA-256 (64 lowercase hex chars after "kind:")
+    let u = UniqueOptions.default_for(60 * SEC_NS)
+    let k1 = compute_unique_key("email", "default", r#"{"id":1}"#, u)
+    let k2 = compute_unique_key("email", "default", r#"{"id":2}"#, u)
+    assert k1 != k2
+    assert k1.starts_with("email:")
+    assert k1.len() == 6 + 64
+
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        migrate()?
+
+        // 2. Atomic ON CONFLICT DO UPDATE uniqueness path deduplicates cleanly
+        let u_opts = InsertOptions {
+            queue: "default"
+            priority: 0
+            max_attempts: 3
+            scheduled_at_ns: .None
+            unique: .Some(u)
+            tags: []
+        }
+        let r1 = insert_with("email", CounterPayload { n: 1 }, u_opts.clone())?
+        let r2 = insert_with("email", CounterPayload { n: 1 }, u_opts)?
+        assert !r1.duplicate
+        assert r2.duplicate
+        assert r1.job.id == r2.job.id
+
+        // 3. release_unstarted returns job to Available with refunded attempt and respects claim_generation fencing
+        let oneshot_opts = InsertOptions {
+            queue: "oneshot"
+            priority: 0
+            max_attempts: 1
+            scheduled_at_ns: .Some(T0)
+            unique: .None
+            tags: []
+        }
+        let ro = sql.tx { tx =>
+            insert_raw_in(tx, "once", r#"{"n":9}"#, oneshot_opts, T0)?
+        }?
+        let c_once1 = claim_batch("oneshot", "w1", 1, 10 * SEC_NS, T0)?
+        let .Some(lease_once1) = c_once1[0].lease() else { assert false; return }
+        assert c_once1[0].attempt == 1
+        assert release_unstarted(lease_once1)? == .Applied(.Available)
+        let after_rel = get(ro.job.id)?
+        assert after_rel is .Some(_)
+        if after_rel is .Some(j) {
+            assert j.state == .Available
+            assert j.attempt == 0
+        }
+        let c_once2 = claim_batch("oneshot", "w2", 1, 10 * SEC_NS, T0 + SEC_NS)?
+        assert c_once2.len() == 1
+        assert c_once2[0].claim_generation == 2
+        // Stale generation-1 release_unstarted MUST fail LostLease
+        assert release_unstarted(lease_once1)? == .LostLease
+
+        // 4. drain_queue_at claims 1-at-a-time: ack error on job #1 does NOT strand jobs #2..#5
+        let drain_opts = InsertOptions {
+            queue: "drain_safe"
+            priority: 0
+            max_attempts: 1
+            scheduled_at_ns: .Some(T0)
+            unique: .None
+            tags: []
+        }
+        sql.tx { tx =>
+            for i in 0..5 {
+                let _ = insert_raw_in(tx, "step", std.json.encode(CounterPayload { n: i.to_i64() }), drain_opts.clone(), T0)?
+            }
+        }?
+        let drain_err = try {
+            drain_queue_at("drain_safe", "w1", 30 * SEC_NS, .Fixed(0), T0, 5, |_| .Snooze(0))?
+        }
+        assert drain_err.is_err()
+        assert count_in_queue("drain_safe", .Available)? == 4
+        assert count_in_queue("drain_safe", .Running)? == 1
+
+        // 5. heartbeat_live and complete_in_live reject leases already expired against authoritative DB clock
+        let live_now = now_utc_ns()
+        let past_opts = InsertOptions {
+            queue: "live_q"
+            priority: 0
+            max_attempts: 3
+            scheduled_at_ns: .Some(live_now - 60 * SEC_NS)
+            unique: .None
+            tags: []
+        }
+        let _ = sql.tx { tx =>
+            insert_raw_in(tx, "expired_live", r#"{"n":1}"#, past_opts, live_now - 60 * SEC_NS)?
+        }?
+        let c_exp = claim_batch("live_q", "w1", 1, 5 * SEC_NS, live_now - 60 * SEC_NS)?
+        let .Some(lease_exp) = c_exp[0].lease() else { assert false; return }
+        assert heartbeat_live(lease_exp, 30 * SEC_NS)? is .None
+        let live_lost = try {
+            sql.tx { tx =>
+                complete_in_live(tx, lease_exp)?
+            }?
+            false
+        } catch {
+            Error.LostLease => true
+            _ => ?
+        }
+        assert live_lost
+
+        // Active lease succeeds under heartbeat_live and complete_in_live
+        let _ = insert_with("active_live", CounterPayload { n: 2 }, InsertOptions {
+            queue: "live_ok"
+            priority: 0
+            max_attempts: 3
+            scheduled_at_ns: .None
+            unique: .None
+            tags: []
+        })?
+        let c_act = claim_batch("live_ok", "w1", 1, 10 * SEC_NS, now_utc_ns())?
+        let .Some(lease_act) = c_act[0].lease() else { assert false; return }
+        let hb_act = heartbeat_live(lease_act, 30 * SEC_NS)?
+        assert hb_act is .Some(_)
+        if hb_act is .Some(l2) {
+            sql.tx { tx =>
+                complete_in_live(tx, l2)?
+            }?
+        }
+        assert count_in_queue("live_ok", .Completed)? == 1
+    }
+
+    // 6. Idle worker claiming a new job must schedule heartbeats per-entry (never spurious cancel after idle)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        migrate()?
+        let cancel_src = std.tasks.CancelSource.new()
+        let tok = cancel_src.token()
+        let handler = IdleCheckHandler {
+            cancel: cancel_src.share()
+        }
+        defer handler.cancel.close()
+        defer cancel_src.close()
+
+        let qcfg = QueueConfig {
+            name: "idle_q"
+            concurrency: 1
+            poll_interval_ms: 5
+            lease_ms: 60
+            batch_size: 1
+            rescue_interval_ms: 0
+        }
+
+        // Enqueue a delayed job (available in 50ms) so the worker sits idle past lease_ms / 3 (20ms) first!
+        let _ = insert_with("after_idle", CounterPayload { n: 1 }, InsertOptions {
+            queue: "idle_q"
+            priority: 0
+            max_attempts: 1
+            scheduled_at_ns: .Some(now_utc_ns() + 50_000_000)
+            unique: .None
+            tags: []
+        })?
+
+        let stats = run_queue_until_cancelled(qcfg, "idle-w", .Fixed(0), tok, handler)?
+        assert stats.completed == 1
+        assert stats.heartbeats >= 1
+        assert stats.lost_leases == 0
+        assert stats.heartbeat_errors == 0
+    }
+}

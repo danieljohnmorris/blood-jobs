@@ -129,6 +129,63 @@ pub fn claim_batch(
     }
 }
 
+/// Strict fenced completion inside an existing caller `sql.Tx` using authoritative database wall-clock time
+/// at write-lock acquisition (`clock_timestamp()` on Postgres, `unixepoch('subsec')` on SQLite).
+/// Prevents resurrecting an expired lease after database lock contention.
+pub fn complete_in_live(tx: sql.Tx, lease: Lease) needs { sql.Db, std.sys.Clock } fails { Error } {
+    let now_ns = now_utc_ns()
+    let n = match sql.Db.dialect() {
+        .Postgres => tx.exec(sql"""
+            UPDATE blood_jobs
+            SET state = 'completed',
+                completed_at_ns = GREATEST($now_ns, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000000000)::BIGINT),
+                lease_until_ns = NULL,
+                worker_id = NULL
+            WHERE id = ${lease.job_id}
+              AND state = 'running'
+              AND claim_generation = ${lease.claim_generation}
+              AND worker_id = ${lease.worker_id}
+              AND lease_until_ns IS NOT NULL
+              AND lease_until_ns > GREATEST($now_ns, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000000000)::BIGINT)
+        """) catch { e => fail .Sql(e) }
+        .Sqlite => tx.exec(sql"""
+            UPDATE blood_jobs
+            SET state = 'completed',
+                completed_at_ns = MAX($now_ns, CAST(unixepoch('subsec') * 1000000000 AS INTEGER)),
+                lease_until_ns = NULL,
+                worker_id = NULL
+            WHERE id = ${lease.job_id}
+              AND state = 'running'
+              AND claim_generation = ${lease.claim_generation}
+              AND worker_id = ${lease.worker_id}
+              AND lease_until_ns IS NOT NULL
+              AND lease_until_ns > MAX($now_ns, CAST(unixepoch('subsec') * 1000000000 AS INTEGER))
+        """) catch { e => fail .Sql(e) }
+        other => fail .UnsupportedDialect(other)
+    }
+    if n == 0 {
+        fail .LostLease
+    }
+}
+
+/// Fenced release of an unstarted claimed job (e.g. when a claim expires before dispatch or
+/// work-channel send fails). Returns the job to `'available'` and refunds the unexecuted attempt,
+/// fenced by `state = 'running'`, `claim_generation`, and `worker_id` so already-rescued jobs are untouched.
+pub fn release_unstarted(lease: Lease) -> TransitionResult needs { sql.Db } fails { Error } {
+    let n = sql"""
+        UPDATE blood_jobs
+        SET state = 'available',
+            attempt = CASE WHEN attempt > 0 THEN attempt - 1 ELSE 0 END,
+            lease_until_ns = NULL,
+            worker_id = NULL
+        WHERE id = ${lease.job_id}
+          AND state = 'running'
+          AND claim_generation = ${lease.claim_generation}
+          AND worker_id = ${lease.worker_id}
+    """.exec() catch { e => fail .Sql(e) }
+    if n > 0 { .Applied(.Available) } else { .LostLease }
+}
+
 /// Strict fenced completion inside an existing caller `sql.Tx`.
 /// Fails with `Error.LostLease` if ownership or lease expired so `sql.tx` automatically rolls
 /// back any preceding business writes in the same transaction.
@@ -294,6 +351,55 @@ pub fn cancel_running(lease: Lease, reason: str, now_ns: i64) -> TransitionResul
           AND lease_until_ns > $now_ns
     """.exec() catch { e => fail .Sql(e) }
     if n > 0 { .Applied(.Cancelled) } else { .LostLease }
+}
+
+/// Fenced monotonic lease extension using authoritative database wall-clock time at write-lock
+/// acquisition (`clock_timestamp()` on Postgres, `unixepoch('subsec')` on SQLite) so an expired
+/// lease can never be resurrected after database lock contention.
+pub fn heartbeat_live(
+    lease: Lease,
+    extend_ns: i64,
+) -> Option<Lease> needs { sql.Db, std.sys.Clock } fails { Error } {
+    if extend_ns <= 0 {
+        fail .InvalidDuration("heartbeat extend_ns must be > 0")
+    }
+    let now_ns = now_utc_ns()
+    let new_deadline = checked_add_ns(now_ns, extend_ns)?
+    let n = match sql.Db.dialect() {
+        .Postgres => sql"""
+            UPDATE blood_jobs
+            SET lease_until_ns = $new_deadline
+            WHERE id = ${lease.job_id}
+              AND state = 'running'
+              AND claim_generation = ${lease.claim_generation}
+              AND worker_id = ${lease.worker_id}
+              AND lease_until_ns IS NOT NULL
+              AND lease_until_ns > GREATEST($now_ns, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000000000)::BIGINT)
+              AND $new_deadline > lease_until_ns
+        """.exec() catch { e => fail .Sql(e) }
+        .Sqlite => sql"""
+            UPDATE blood_jobs
+            SET lease_until_ns = $new_deadline
+            WHERE id = ${lease.job_id}
+              AND state = 'running'
+              AND claim_generation = ${lease.claim_generation}
+              AND worker_id = ${lease.worker_id}
+              AND lease_until_ns IS NOT NULL
+              AND lease_until_ns > MAX($now_ns, CAST(unixepoch('subsec') * 1000000000 AS INTEGER))
+              AND $new_deadline > lease_until_ns
+        """.exec() catch { e => fail .Sql(e) }
+        other => fail .UnsupportedDialect(other)
+    }
+    if n > 0 {
+        .Some(Lease {
+            job_id: lease.job_id
+            claim_generation: lease.claim_generation
+            worker_id: lease.worker_id.clone()
+            lease_until_ns: new_deadline
+        })
+    } else {
+        .None
+    }
 }
 
 /// Fenced monotonic lease extension: requires active ownership, matching `claim_generation`,
