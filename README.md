@@ -1,6 +1,7 @@
 # blood-jobs (`namespace jobs`)
 
 [![CI](https://github.com/danieljohnmorris/blood-jobs/actions/workflows/ci.yml/badge.svg)](https://github.com/danieljohnmorris/blood-jobs/actions/workflows/ci.yml)
+[![blood.so](https://blood.so/badges/danieljohnmorris--blood-jobs.svg)](https://blood.so/project/danieljohnmorris--blood-jobs/?utm_source=github&utm_medium=badge)
 [![Blood v0.0.26](https://img.shields.io/badge/Blood-v0.0.26-b91c1c)](https://github.com/anomalyco/blood)
 [![Zero FFI](https://img.shields.io/badge/FFI-none%20%28pure%20Blood%29-0f766e)](#features)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
