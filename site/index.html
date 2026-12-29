@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>blood-jobs v0.3.0 — Transactional Background Job Queue for Blood</title>
+  <meta name="description" content="River/Oban-style transactional background job queue for Blood v0.0.26 over pkg/sql (PostgreSQL + SQLite), pkg/schedule, and std.tasks.">
+  <meta property="og:title" content="blood-jobs v0.3.0">
+  <meta property="og:description" content="River/Oban-style transactional background job queue for Blood v0.0.26 over pkg/sql (PostgreSQL + SQLite), pkg/schedule, and std.tasks.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="stack-bar">
+    <div class="stack-bar-inner">
+      <span class="stack-brand"><span class="stack-dot"></span>Blood Production Stack</span>
+      <nav class="stack-links">
+        <a href="https://danieljohnmorris.github.io/blood-jobs/" class="active">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/">blood-mw</a> <a href="https://blood.so">blood.so</a>
+      </nav>
+    </div>
+  </div>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="logo" href="index.html"><span>blood-jobs</span><span class="logo-ver">v0.3.0</span></a>
+      <nav class="nav-links">
+        <a href="index.html" class="current">Overview</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href="#guarantees">Security &amp; Guarantees</a>
+        <a href="https://github.com/danieljohnmorris/blood-jobs" class="nav-cta">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <h1>Transactional background jobs, right inside your SQL database.</h1>
+          <p class="lead">Pure-Blood River/Oban-style durable job queue over <code>pkg/sql</code> (PostgreSQL <code>SKIP LOCKED</code> + SQLite WAL), <code>pkg/schedule</code> cron &amp; jittered backoff, and <code>std.tasks</code> workers — zero Redis required.</p>
+          <div class="hero-actions">
+            <div class="install-cmd">
+              <span>$ blood pkg add github:danieljohnmorris/blood-jobs@v0.3.0</span>
+              <button type="button" data-copy="blood pkg add github:danieljohnmorris/blood-jobs@v0.3.0">Copy</button>
+            </div>
+            <a class="btn-secondary" href="https://github.com/danieljohnmorris/blood-jobs">View source</a>
+          </div>
+        </div>
+        <ul class="ledger">
+          <li><span class="ledger-key">Backends</span><span class="ledger-val"><strong>PostgreSQL &amp; SQLite</strong> via <code>pkg/sql</code> · atomic enqueue inside your app transaction</span></li>
+          <li><span class="ledger-key">Throughput</span><span class="ledger-val"><strong>~96,600 batch enqueues/s</strong> · ~55,900 single-tx/s · ~13,100 claim+complete/s (M3 Max)</span></li>
+          <li><span class="ledger-key">Reliability</span><span class="ledger-val"><strong>Lease heartbeats</strong> · stale-lease reaper · idempotency keys · dead-letter queue</span></li>
+          <li><span class="ledger-key">Audit &amp; CI</span><span class="ledger-val"><strong>3× Astra 6.3 rounds</strong> · 0 Critical · <code>0 lint findings</code> · 11/11 scrubbed release tests</span></li>
+        </ul>
+      </div>
+    </section>
+
+    <div class="container">
+      <h2 id="quickstart">Quickstart</h2>
+      <div class="code-tabs">
+        <div class="tab-bar" role="tablist">
+          <button class="tab-btn" role="tab" aria-selected="true" data-tab="enqueue">Transactional Enqueue</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="worker">Worker Loop</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="cron">Cron & DLQ</button>
+        </div>
+        <div class="tab-panel active" data-panel="enqueue">
+<pre>let store = jobs.JobStore.sqlite(conn)?
+store.migrate()?
+
+// Enqueue inside your own database transaction
+let id = store.enqueue(jobs.EnqueueOpts {
+    queue: &quot;emails&quot;
+    kind: &quot;send_welcome&quot;
+    payload: &quot;{\&quot;user_id\&quot;: 42}&quot;
+    priority: 10
+    max_attempts: 5
+    unique_key: .Some(&quot;welcome:42&quot;)
+})?</pre>
+        </div>
+        <div class="tab-panel" data-panel="worker">
+<pre>let worker = jobs.Worker.new(store, jobs.WorkerConfig {
+    queue: &quot;emails&quot;
+    lease_secs: 60
+    poll_interval_ms: 250
+})
+worker.run_once(|job| {
+    // Handle job.payload; return Ok(()) or fail to retry with backoff
+    send_email(job.payload)?
+})?</pre>
+        </div>
+        <div class="tab-panel" data-panel="cron">
+<pre>// Periodic schedules powered by pkg/schedule
+// Failed jobs exceeding max_attempts move cleanly to the Dead-Letter Queue
+let dead = store.list_dead(&quot;emails&quot;, 50)?
+store.retry_dead(dead[0].id)?</pre>
+        </div>
+      </div>
+
+      <h2>Benchmarks (Apple M3 Max, <code>--release</code>)</h2>
+      <div class="bar-row"><div class="bar-label">Batch enqueue (100 jobs/tx)</div><div class="bar-track"><div class="bar-fill" style="width:100%"></div></div><div class="bar-val">~96,600 jobs/s</div></div>
+      <div class="bar-row"><div class="bar-label">Single-transaction enqueue</div><div class="bar-track"><div class="bar-fill" style="width:58%"></div></div><div class="bar-val">~55,900 jobs/s</div></div>
+      <div class="bar-row"><div class="bar-label">Full claim + complete cycle</div><div class="bar-track"><div class="bar-fill" style="width:14%"></div></div><div class="bar-val">~13,100 jobs/s</div></div>
+
+      <h2 id="guarantees">Verified Guarantees</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Guarantee</th><th>Implementation</th><th>Status</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>Atomic Enqueue</strong></td><td>Jobs commit or roll back with your application's SQL transaction</td><td><span class="badge-ok">Verified</span></td></tr>
+            <tr><td><strong>Lease Fencing</strong></td><td>Fencing tokens prevent duplicate completion after lease expiration</td><td><span class="badge-ok">Verified</span></td></tr>
+            <tr><td><strong>Unique Deduplication</strong></td><td>Optional <code>unique_key</code> prevents duplicate pending jobs</td><td><span class="badge-ok">Verified</span></td></tr>
+            <tr><td><strong>Zero External Broker</strong></td><td>Runs directly on PostgreSQL or SQLite with zero C FFI</td><td><span class="badge-ok">Verified</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout">
+        <strong>Verification command:</strong> Run <code>blood check --all-errors &amp;&amp; blood lint &amp;&amp; blood test &amp;&amp; BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release</code> to reproduce every check locally on Blood <code>v0.0.26</code>.
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div><strong>blood-jobs</strong> · Pure Blood v0.0.26 · MIT License · Copyright &copy; 2026 Daniel John Morris</div>
+      <div class="footer-stack"><a href="https://danieljohnmorris.github.io/blood-jobs/">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/">blood-mw</a> <a href="https://blood.so">blood.so</a></div>
+    </div>
+  </footer>
+  <script src="app.js"></script>
+</body>
+</html>
