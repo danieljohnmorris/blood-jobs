@@ -9,7 +9,7 @@
 
 ## Audit Status
 
-`blood-jobs` has undergone multiple AI-assisted adversarial reviews (`openai-codex/gpt-6.3-astra`) and automated Greptile Security checks. There has been no independent third-party human security audit.
+`blood-jobs` has undergone multiple adversarial security reviews and automated static security checks. There has been no independent third-party human security audit.
 
 ## Supported Versions
 
