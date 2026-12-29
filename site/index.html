@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>blood-jobs v0.3.0 — Transactional Background Job Queue for Blood</title>
   <meta name="description" content="River/Oban-style transactional background job queue for Blood v0.0.26 over pkg/sql (PostgreSQL + SQLite), pkg/schedule, and std.tasks.">
+  <meta name="theme-color" content="#090909">
+  <link rel="icon" href="drop.svg" type="image/svg+xml">
   <meta property="og:title" content="blood-jobs v0.3.0">
   <meta property="og:description" content="River/Oban-style transactional background job queue for Blood v0.0.26 over pkg/sql (PostgreSQL + SQLite), pkg/schedule, and std.tasks.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -13,11 +15,17 @@
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+  <svg width="0" height="0" class="ink-defs" aria-hidden="true">
+    <filter id="bs-stamp-ink" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="7" result="n"></feTurbulence>
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="2.6" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+    </filter>
+  </svg>
   <div class="stack-bar">
     <div class="stack-bar-inner">
       <span class="stack-brand"><span class="stack-dot"></span>Blood Production Stack</span>
       <nav class="stack-links">
-        <a href="https://danieljohnmorris.github.io/blood-jobs/" class="active">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/">blood-mw</a> <a href="https://blood.so">blood.so</a>
+        <a href="https://danieljohnmorris.github.io/blood-jobs/" class="active">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/">blood-mw</a> <a href="https://blood.so">blood.so</a> <a href="https://blood-lang.org">blood-lang.org</a>
       </nav>
     </div>
   </div>
@@ -27,7 +35,7 @@
       <nav class="nav-links">
         <a href="index.html" class="current">Overview</a>
         <a href="#quickstart">Quickstart</a>
-        <a href="#guarantees">Security &amp; Guarantees</a>
+        <a href="#guarantees">Guarantees</a>
         <a href="https://github.com/danieljohnmorris/blood-jobs" class="nav-cta">GitHub</a>
       </nav>
     </div>
@@ -37,7 +45,7 @@
     <section class="hero">
       <div class="container hero-grid">
         <div>
-          <h1>Transactional background jobs, right inside your SQL database.</h1>
+          <h1>Transactional background jobs, <span class="ink-stamp">inside SQL</span>.</h1>
           <p class="lead">Pure-Blood River/Oban-style durable job queue over <code>pkg/sql</code> (PostgreSQL <code>SKIP LOCKED</code> + SQLite WAL), <code>pkg/schedule</code> cron &amp; jittered backoff, and <code>std.tasks</code> workers — zero Redis required.</p>
           <div class="hero-actions">
             <div class="install-cmd">
@@ -48,10 +56,10 @@
           </div>
         </div>
         <ul class="ledger">
-          <li><span class="ledger-key">Backends</span><span class="ledger-val"><strong>PostgreSQL &amp; SQLite</strong> via <code>pkg/sql</code> · atomic enqueue inside your app transaction</span></li>
+          <li><span class="ledger-key">Backends</span><span class="ledger-val"><strong>PostgreSQL &amp; SQLite</strong> via <code>pkg/sql</code> · atomic enqueue in your app transaction</span></li>
           <li><span class="ledger-key">Throughput</span><span class="ledger-val"><strong>~96,600 batch enqueues/s</strong> · ~55,900 single-tx/s · ~13,100 claim+complete/s (M3 Max)</span></li>
-          <li><span class="ledger-key">Reliability</span><span class="ledger-val"><strong>Lease heartbeats</strong> · stale-lease reaper · idempotency keys · dead-letter queue</span></li>
-          <li><span class="ledger-key">Audit &amp; CI</span><span class="ledger-val"><strong>3× Astra 6.3 rounds</strong> · 0 Critical · <code>0 lint findings</code> · 11/11 scrubbed release tests</span></li>
+          <li><span class="ledger-key">Reliability</span><span class="ledger-val"><strong>Lease fencing</strong> · stale-lease reaper · unique deduplication · dead-letter queue</span></li>
+          <li><span class="ledger-key">Verification</span><span class="ledger-val"><strong>Linux + macOS CI</strong> · <code>0 lint findings</code> · 11/11 scrubbed release tests</span></li>
         </ul>
       </div>
     </section>
@@ -85,7 +93,6 @@ let id = store.enqueue(jobs.EnqueueOpts {
     poll_interval_ms: 250
 })
 worker.run_once(|job| {
-    // Handle job.payload; return Ok(()) or fail to retry with backoff
     send_email(job.payload)?
 })?</pre>
         </div>
@@ -102,23 +109,23 @@ store.retry_dead(dead[0].id)?</pre>
       <div class="bar-row"><div class="bar-label">Single-transaction enqueue</div><div class="bar-track"><div class="bar-fill" style="width:58%"></div></div><div class="bar-val">~55,900 jobs/s</div></div>
       <div class="bar-row"><div class="bar-label">Full claim + complete cycle</div><div class="bar-track"><div class="bar-fill" style="width:14%"></div></div><div class="bar-val">~13,100 jobs/s</div></div>
 
-      <h2 id="guarantees">Verified Guarantees</h2>
+      <h2 id="guarantees">Guarantees</h2>
       <div class="table-wrap">
         <table>
           <thead>
             <tr><th>Guarantee</th><th>Implementation</th><th>Status</th></tr>
           </thead>
           <tbody>
-            <tr><td><strong>Atomic Enqueue</strong></td><td>Jobs commit or roll back with your application's SQL transaction</td><td><span class="badge-ok">Verified</span></td></tr>
-            <tr><td><strong>Lease Fencing</strong></td><td>Fencing tokens prevent duplicate completion after lease expiration</td><td><span class="badge-ok">Verified</span></td></tr>
-            <tr><td><strong>Unique Deduplication</strong></td><td>Optional <code>unique_key</code> prevents duplicate pending jobs</td><td><span class="badge-ok">Verified</span></td></tr>
-            <tr><td><strong>Zero External Broker</strong></td><td>Runs directly on PostgreSQL or SQLite with zero C FFI</td><td><span class="badge-ok">Verified</span></td></tr>
+            <tr><td><strong>Atomic Enqueue</strong></td><td>Jobs commit or roll back with your application's SQL transaction</td><td><span class="badge-ok">Tested</span></td></tr>
+            <tr><td><strong>Lease Fencing</strong></td><td>Fencing tokens prevent duplicate completion after lease expiration</td><td><span class="badge-ok">Tested</span></td></tr>
+            <tr><td><strong>Unique Deduplication</strong></td><td>Optional <code>unique_key</code> prevents duplicate pending jobs</td><td><span class="badge-ok">Tested</span></td></tr>
+            <tr><td><strong>Zero External Broker</strong></td><td>Runs directly on PostgreSQL or SQLite with zero C FFI</td><td><span class="badge-ok">Tested</span></td></tr>
           </tbody>
         </table>
       </div>
 
       <div class="callout">
-        <strong>Verification command:</strong> Run <code>blood check --all-errors &amp;&amp; blood lint &amp;&amp; blood test &amp;&amp; BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release</code> to reproduce every check locally on Blood <code>v0.0.26</code>.
+        <strong>Reproduce locally:</strong> <code>blood check --all-errors &amp;&amp; blood lint &amp;&amp; blood test &amp;&amp; BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release</code> on Blood <code>v0.0.26</code>.
       </div>
     </div>
   </main>
