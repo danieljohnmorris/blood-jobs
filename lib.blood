@@ -6,4 +6,4 @@ namespace jobs
 /// with monotonic `claim_generation` lease fencing, `FOR UPDATE SKIP LOCKED` claiming,
 /// serialized uniqueness, durable periodic cron ledger, O(1) backoff/jitter,
 /// automatic lease heartbeats, and bounded crash rescue.
-pub const VERSION: str = "0.3.1"
+pub const VERSION: str = "0.4.0"

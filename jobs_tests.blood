@@ -814,3 +814,38 @@ test "Security: SHA-256 unique_key, live DB-clock lease fencing, release_unstart
         assert stats.heartbeat_errors == 0
     }
 }
+
+test "BatchWorkflow DAG fan-out completion, failure, and single callback" {
+    let b = BatchWorkflow.new("batch-1", "export_reports", .Some("notify_done"), "{\"batch\":\"batch-1\"}")?
+    assert b.status() == .Pending
+    assert !b.should_trigger_callback()
+
+    assert b.add_child(101)?
+    assert !b.add_child(101)? // idempotent duplicate
+    assert b.add_child(102)?
+    assert b.total_children == 2
+
+    let s1 = b.record_child_state(101, .Completed)?
+    assert s1 == .Running
+    assert !b.should_trigger_callback()
+
+    // Duplicate terminal report is ignored
+    let s1_dup = b.record_child_state(101, .Discarded)?
+    assert s1_dup == .Running
+    assert b.failed_children == 0
+
+    let s2 = b.record_child_state(102, .Completed)?
+    assert s2 == .Completed
+    assert b.should_trigger_callback()
+    assert b.mark_callback_dispatched()
+    assert !b.mark_callback_dispatched() // callback fires at most once
+
+    // Failure dominates once all children settle
+    let bf = BatchWorkflow.new("batch-2", "pipeline", .Some("on_fail"), "{}")?
+    assert bf.add_child(201)?
+    assert bf.add_child(202)?
+    let _ = bf.record_child_state(201, .Completed)?
+    let sf = bf.record_child_state(202, .Discarded)?
+    assert sf == .Failed
+    assert bf.should_trigger_callback()
+}

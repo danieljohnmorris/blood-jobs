@@ -1,0 +1,145 @@
+namespace jobs
+
+/// Maximum child jobs tracked by a single `BatchWorkflow`.
+pub const MAX_BATCH_CHILDREN: u64 = 10_000
+
+/// Lifecycle state of a DAG / fan-out batch workflow.
+@derive(Copy, Eq, Show)
+pub enum BatchStatus {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ChildOutcome {
+    Pending,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// Pure, deterministic DAG / batch workflow tracker (Oban Pro / River Pro style):
+/// tracks a fan-out set of child job IDs, transitions atomically from `Pending` -> `Running`
+/// -> `Completed` / `Failed` / `Cancelled`, and triggers the completion callback at most once.
+@derive(Eq, Show)
+pub struct BatchWorkflow {
+    pub id: str,
+    pub name: str,
+    pub callback_kind: Option<str>,
+    pub callback_args_json: str,
+    pub callback_dispatched: bool,
+    pub total_children: u64,
+    pub completed_children: u64,
+    pub failed_children: u64,
+    pub cancelled_children: u64,
+    children: Map<i64, ChildOutcome>,
+}
+
+/// Create a new empty `BatchWorkflow` with optional completion callback metadata.
+pub fn BatchWorkflow.new(id: str, name: str, callback_kind: Option<str>, callback_args_json: str) -> BatchWorkflow fails { Error } {
+    if id.is_empty() {
+        fail .InvalidConfig("batch id must not be empty")
+    }
+    if name.is_empty() {
+        fail .InvalidConfig("batch name must not be empty")
+    }
+    BatchWorkflow {
+        id: id.clone()
+        name: name.clone()
+        callback_kind: callback_kind.clone()
+        callback_args_json: callback_args_json.clone()
+        callback_dispatched: false
+        total_children: 0
+        completed_children: 0
+        failed_children: 0
+        cancelled_children: 0
+        children: Map.new<i64, ChildOutcome>()
+    }
+}
+
+/// Register a child job ID in this batch (idempotent for duplicates; enforces `MAX_BATCH_CHILDREN`).
+pub fn BatchWorkflow.add_child(mut b: BatchWorkflow, job_id: i64) -> bool fails { Error } {
+    if b.callback_dispatched {
+        fail .InvalidState("cannot add child job after batch callback has been dispatched")
+    }
+    if b.children.contains(job_id) {
+        return false
+    }
+    if b.total_children >= MAX_BATCH_CHILDREN {
+        fail .InvalidConfig("batch exceeds MAX_BATCH_CHILDREN ($MAX_BATCH_CHILDREN)")
+    }
+    b.children.insert(job_id, .Pending)
+    b.total_children += 1
+    true
+}
+
+/// Record a terminal job state (`Completed`, `Discarded`, or `Cancelled`) for a child job.
+/// Idempotent: once a child reaches a terminal outcome, repeated reports are ignored.
+pub fn BatchWorkflow.record_child_state(mut b: BatchWorkflow, job_id: i64, state: JobState) -> BatchStatus fails { Error } {
+    let cur = match try { b.children.get(job_id)? } {
+        .Ok(c) => c
+        .Err(_) => fail .NotFound
+    }
+    if cur != .Pending {
+        return b.status()
+    }
+    match state {
+        .Completed => {
+            b.children.insert(job_id, .Completed)
+            b.completed_children += 1
+        }
+        .Discarded => {
+            b.children.insert(job_id, .Failed)
+            b.failed_children += 1
+        }
+        .Cancelled => {
+            b.children.insert(job_id, .Cancelled)
+            b.cancelled_children += 1
+        }
+        _ => {}
+    }
+    b.status()
+}
+
+/// Compute the deterministic aggregate `BatchStatus` from child counts.
+pub fn BatchWorkflow.status(b: BatchWorkflow) -> BatchStatus {
+    if b.total_children == 0 {
+        return .Pending
+    }
+    let settled = b.completed_children + b.failed_children + b.cancelled_children
+    if settled == 0 {
+        return .Pending
+    }
+    if settled < b.total_children {
+        return .Running
+    }
+    if b.failed_children > 0 {
+        return .Failed
+    }
+    if b.cancelled_children > 0 {
+        return .Cancelled
+    }
+    .Completed
+}
+
+/// Returns `true` iff all children have settled into terminal states, a callback is configured,
+/// and the callback has not yet been dispatched.
+pub fn BatchWorkflow.should_trigger_callback(b: BatchWorkflow) -> bool {
+    if b.callback_dispatched || b.total_children == 0 || b.callback_kind is .None {
+        return false
+    }
+    let st = b.status()
+    st == .Completed || st == .Failed || st == .Cancelled
+}
+
+/// Mark the completion callback as dispatched (returns `false` if already dispatched or not ready).
+pub fn BatchWorkflow.mark_callback_dispatched(mut b: BatchWorkflow) -> bool {
+    if !b.should_trigger_callback() {
+        return false
+    }
+    b.callback_dispatched = true
+    true
+}
