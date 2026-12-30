@@ -5,6 +5,7 @@
 [![Blood v0.0.26](https://img.shields.io/badge/Blood-v0.0.26-b91c1c)](https://github.com/anomalyco/blood)
 [![Zero FFI](https://img.shields.io/badge/FFI-none%20%28pure%20Blood%29-0f766e)](#features)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![BloodPkg](https://bloodpkg.org/badge/danieljohnmorris/blood-jobs.svg)](https://bloodpkg.org/pkg/danieljohnmorris/blood-jobs/)
 
 A **River / Oban-style transactional background job queue** for [Blood](https://github.com/anomalyco/blood) — pure Blood, zero `unsafe`, zero C FFI.
 
