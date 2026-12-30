@@ -1,6 +1,7 @@
 # blood-jobs (`namespace jobs`)
 
 [![CI](https://github.com/danieljohnmorris/blood-jobs/actions/workflows/ci.yml/badge.svg)](https://github.com/danieljohnmorris/blood-jobs/actions/workflows/ci.yml)
+[![Docs](https://img.shields.io/badge/docs-blood--jobs-dc1f3a)](https://danieljohnmorris.github.io/blood-jobs/)
 [![blood.so](https://blood.so/badges/danieljohnmorris--blood-jobs.svg)](https://blood.so/project/danieljohnmorris--blood-jobs/?utm_source=github&utm_medium=badge)
 [![Blood v0.0.26](https://img.shields.io/badge/Blood-v0.0.26-b91c1c)](https://github.com/anomalyco/blood)
 [![Zero FFI](https://img.shields.io/badge/FFI-none%20%28pure%20Blood%29-0f766e)](#features)
@@ -11,6 +12,8 @@ A **River / Oban-style transactional background job queue** for [Blood](https://
 Enqueue typed jobs atomically inside your existing `pkg/sql` transaction (**PostgreSQL** or **SQLite**). No Redis, RabbitMQ, or separate queue broker required.
 
 ---
+
+- **Documentation (v0.3.1):** [danieljohnmorris.github.io/blood-jobs/](https://danieljohnmorris.github.io/blood-jobs/)
 
 ## Why transactional jobs?
 
